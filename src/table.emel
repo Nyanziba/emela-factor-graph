@@ -1,0 +1,46 @@
+# An array that is cheap to change: `Array[Array[A]]`, cut into leaves of `WIDTH`.
+#
+# `Array.set` copies the whole array on the JS target. Here it copies one leaf and the list of
+# leaves. On the other targets it copies nothing, as long as nowhere else refers to the table. So
+# a loop must hand a table on as an argument of its own: a field of a record or of a tuple that is
+# still in use is one more reference. For the same reason this is not an opaque type.
+
+import Std.Array
+import Std.Array.{Array}
+
+const WIDTH = 64
+
+## `size` copies of `value`.
+pub fn repeat[A](value: A, size: Int) -> Array[Array[A]] {
+  Array.repeat(Array.repeat(value, WIDTH), (size + WIDTH - 1) / WIDTH)
+}
+
+## The element at `index`. A defect if out of range.
+pub fn at[A](t: Array[Array[A]], index: Int) -> A {
+  t.get(index / WIDTH) match {
+    Some(leaf) -> leaf.get(index % WIDTH) match {
+      Some(x) -> x
+      None    -> panic("Table.at was given the position #{index}")
+    }
+    None -> panic("Table.at was given the position #{index}")
+  }
+}
+
+## The table with `value` at `index`. A defect if out of range.
+pub fn set[A](t: Array[Array[A]], index: Int, value: A) -> Array[Array[A]] {
+  place = index / WIDTH
+  t.get(place) match {
+    Some(leaf) -> {
+      # The empty leaf takes the place of this one, so that this one has no other reference.
+      hole = t.set(place, Array.empty())
+      hole.set(place, leaf.set(index % WIDTH, value))
+    }
+    None -> panic("Table.set was given the position #{index}")
+  }
+}
+
+## Puts `x` at the head of the list at `index`. A defect if out of range.
+pub fn push[A](t: Array[Array[List[A]]], index: Int, x: A) -> Array[Array[List[A]]] {
+  xs = at(t, index)
+  set(t, index, [x, ..xs])
+}

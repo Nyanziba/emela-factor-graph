@@ -1,0 +1,88 @@
+# The factors of a factor graph: what is known about the variables.
+#
+# A factor compares a measurement with what the variables predict. The difference is its residual
+# `r`, and its cost is `transpose(r) * information * r`. The information matrix is the inverse of
+# the covariance of the measurement. The optimization looks for the variables with the least sum of
+# costs.
+#
+# ```emela
+# import Autodiff.Dual
+# import FactorGraph.Factor
+# import Math.Numeric.{Num}
+#
+# # A distance from the origin that was measured as 2, with a standard deviation of 0.1.
+# key = points.key(0)
+# distance = Factor.from_residual(
+#   [key],
+#   Matrix.from_rows([[100.0]]),
+#   |state: Variables[Vec2[Float]], deltas| {
+#     p = state.at(key)
+#     deltas.flatten() match {
+#       [dx, dy] -> {
+#         q = Vec2(x: Dual.constant(p.x).add(dx), y: Dual.constant(p.y).add(dy))
+#         [q.norm().sub(Dual.constant(2.0))]
+#       }
+#       _ -> []
+#     }
+#   },
+# )
+# ```
+
+import Autodiff.Dual
+import Autodiff.Dual.{Dual}
+import Linalg.Matrix.{Matrix}
+import Linalg.Matrix
+import Linalg.Vector.{Vector}
+import Linalg.Vector
+import Quadratic
+import Quadratic.{Quadratic}
+import Variables.{Key}
+
+## A factor over the state `S`. `keys` names each variable that `linearize` reads, once.
+pub type Factor[S](keys: List[Key], linearize: fn(S) -> Quadratic)
+
+## The factor with the residual and the Jacobians that `linearize` gives, one Jacobian for each key.
+pub fn from_jacobians[S](
+  keys: List[Key],
+  information: Matrix[Float],
+  linearize: fn(S) -> (Vector[Float], List[Matrix[Float]]) fails {} uses {},
+) -> Factor[S] {
+  Factor(keys:, linearize: |state| {
+    (residual, jacobians) = linearize(state)
+    Quadratic.from_jacobians(residual, information, jacobians)
+  })
+}
+
+## The factor with the residual that `residual` gives. The Jacobians come from automatic
+## differentiation: `residual` gets the change of each variable as numbers that carry a derivative,
+## and must apply it to the value in the state. The value of every change is 0.
+pub fn from_residual[S](
+  keys: List[Key],
+  information: Matrix[Float],
+  residual: fn(S, List[List[Dual[Float]]]) -> List[Dual[Float]] fails {} uses {},
+) -> Factor[S] {
+  sizes = keys.map(|k| k.dimension)
+  zeros = List.range(0, sizes.fold(0, |a, b| a + b)).map(|_| 0.0)
+  from_jacobians(keys, information, |state| {
+    (values, rows) = Dual.jacobian(|flat| residual(state, cut(flat, sizes)), zeros)
+    (Vector.from_list(values), columns_of(Matrix.from_rows(rows), 0, sizes))
+  })
+}
+
+fn cut[A](flat: List[A], sizes: List[Int]) -> List[List[A]] {
+  sizes match {
+    []          -> []
+    [n, ..rest] -> [flat.take(n), ..cut(flat.drop(n), rest)]
+  }
+}
+
+fn columns_of(m: Matrix[Float], first: Int, sizes: List[Int]) -> List[Matrix[Float]] {
+  (rows, _) = m.size()
+  sizes match {
+    [] -> []
+    [n, ..rest] -> [
+      Matrix.tabulate(rows, n, |i, j| m.get(i, first + j).or(0.0)),
+      ..columns_of(m, first + n, rest),
+    ]
+  }
+}

@@ -1,0 +1,307 @@
+# The order in which the variables are eliminated.
+#
+# Eliminating a variable ties all of its neighbors to each other, and each new tie costs memory and
+# time. The minimum degree rule keeps the ties few: it always takes a variable that has the least
+# neighbors at that moment.
+#
+# The new ties are not written out. The neighbors of an eliminated variable are kept once, as an
+# element, and a variable lists the elements it is in. The degree is then a bound from above, which
+# counts a neighbor twice when it is in two older elements. This is the method of AMD (Amestoy, Davis
+# and Duff, 1996).
+
+import Std.Array.{Array}
+import Table
+
+## A variable, and the later ones that it was tied to when it was eliminated. `weight` is the sum of
+## their sizes.
+pub type Step(variable: Int, neighbors: List[Int], weight: Int)
+  derive Eq, Show
+
+## Eliminates the variables `0` to `sizes.size() - 1`. Each of `cliques` lists variables that are
+## tied to each other. The last step comes first in the result.
+pub fn minimum_degree(sizes: Array[Int], cliques: List[List[Int]]) -> List[Step] {
+  n = sizes.size()
+  total = sizes.fold(0, |a, b| a + b)
+  tied = cliques.fold(Table.repeat([], n), |t, clique| tie(clique, clique, t))
+  variables = without_repeats(n - 1, tied, Table.repeat(-1, n))
+  degrees = List.range(0, n).fold(
+    Table.repeat(0, n),
+    |t, v| Table.set(t, v, weight_of(Table.at(variables, v), sizes, 0)),
+  )
+  # From the last variable, so that the first one is at the head.
+  buckets = List.range(0, n).reverse().fold(
+    Table.repeat([], total + 1),
+    |t, v| Table.push(t, Table.at(degrees, v), v),
+  )
+  steps = eliminate(
+    sizes,
+    0,
+    total,
+    total,
+    buckets,
+    degrees,
+    variables,
+    Table.repeat([], n),
+    Table.repeat([], n),
+    Table.repeat(0, n),
+    Table.repeat(0, n),
+    Table.repeat(-1, n),
+    [],
+  )
+  if steps.length() != n {
+    panic("Ordering: #{steps.length()} of #{n} variables were eliminated")
+  }
+  steps
+}
+
+fn tie(
+  rest: List[Int],
+  clique: List[Int],
+  tied: Array[Array[List[Int]]],
+) -> Array[Array[List[Int]]] {
+  rest match {
+    [] -> tied
+    [v, ..rest1] -> {
+      others = clique.fold(Table.at(tied, v), |acc, u| if u == v { acc } else { [u, ..acc] })
+      tie(rest1, clique, Table.set(tied, v, others))
+    }
+  }
+}
+
+fn without_repeats(
+  v: Int,
+  tied: Array[Array[List[Int]]],
+  marks: Array[Array[Int]],
+) -> Array[Array[List[Int]]] {
+  if v < 0 {
+    tied
+  } else {
+    (kept, marks1) = fresh(Table.at(tied, v), v, marks, [])
+    without_repeats(v - 1, Table.set(tied, v, kept), marks1)
+  }
+}
+
+# Adds the variables of `candidates` that do not have the mark `v` yet to `acc`, and marks them.
+fn fresh(
+  candidates: List[Int],
+  v: Int,
+  marks: Array[Array[Int]],
+  acc: List[Int],
+) -> (List[Int], Array[Array[Int]]) {
+  candidates match {
+    [] -> (acc, marks)
+    [u, ..rest] -> if Table.at(marks, u) == v {
+      fresh(rest, v, marks, acc)
+    } else {
+      fresh(rest, v, Table.set(marks, u, v), [u, ..acc])
+    }
+  }
+}
+
+fn weight_of(variables: List[Int], sizes: Array[Int], acc: Int) -> Int {
+  variables match {
+    []          -> acc
+    [v, ..rest] -> weight_of(rest, sizes, acc + size_of(sizes, v))
+  }
+}
+
+fn size_of(sizes: Array[Int], variable: Int) -> Int {
+  sizes.get(variable) match {
+    Some(n) -> n
+    None    -> panic("Ordering: there is no variable #{variable}")
+  }
+}
+
+# `buckets` lists the variables by their degree. No degree is less than `least` or more than `most`.
+# `left` is the weight of the variables that are not eliminated.
+# A variable is listed once for each degree it has had, and only the present one, in `degrees`,
+# counts. The degree of an eliminated variable is -1.
+#
+# A variable is tied to those in `variables` and to the members of each of its `elements`. An
+# element has the number of the variable whose elimination made it. `weights` are the
+# weights of the members, and `outside` and `marks` are working space.
+fn eliminate(
+  sizes: Array[Int],
+  least: Int,
+  most: Int,
+  left: Int,
+  buckets: Array[Array[List[Int]]],
+  degrees: Array[Array[Int]],
+  variables: Array[Array[List[Int]]],
+  elements: Array[Array[List[Int]]],
+  members: Array[Array[List[Int]]],
+  weights: Array[Array[Int]],
+  outside: Array[Array[Int]],
+  marks: Array[Array[Int]],
+  done: List[Step],
+) -> List[Step] {
+  if least > most {
+    done
+  } else {
+    Table.at(buckets, least) match {
+      [] -> eliminate(
+        sizes,
+        least + 1,
+        most,
+        left,
+        buckets,
+        degrees,
+        variables,
+        elements,
+        members,
+        weights,
+        outside,
+        marks,
+        done,
+      )
+      [v, ..rest] -> {
+        buckets1 = Table.set(buckets, least, rest)
+        if Table.at(degrees, v) != least {
+          eliminate(
+            sizes,
+            least,
+            most,
+            left,
+            buckets1,
+            degrees,
+            variables,
+            elements,
+            members,
+            weights,
+            outside,
+            marks,
+            done,
+          )
+        } else {
+          own = Table.at(elements, v)
+          (near, marks1) = fresh(Table.at(variables, v), v, Table.set(marks, v, v), [])
+          (neighbors, marks2) = fresh_members(own, members, v, marks1, near)
+          weight = weight_of(neighbors, sizes, 0)
+          left1 = left - size_of(sizes, v)
+          # The elements of `v` have nothing outside the new one and `v` itself, so `updated` drops
+          # them.
+          outside1 = with_weights([v, ..neighbors], elements, weights, outside)
+          outside2 = less_sizes([v, ..neighbors], elements, sizes, outside1)
+          (least1, buckets2, degrees1, variables1, elements1) = updated(
+            neighbors,
+            v,
+            weight,
+            left1,
+            sizes,
+            outside2,
+            marks2,
+            least,
+            buckets1,
+            Table.set(degrees, v, -1),
+            variables,
+            elements,
+          )
+          eliminate(
+            sizes,
+            least1,
+            most,
+            left1,
+            buckets2,
+            degrees1,
+            variables1,
+            elements1,
+            Table.set(members, v, neighbors),
+            Table.set(weights, v, weight),
+            outside2,
+            marks2,
+            [Step(variable: v, neighbors:, weight:), ..done],
+          )
+        }
+      }
+    }
+  }
+}
+
+fn fresh_members(
+  elements: List[Int],
+  members: Array[Array[List[Int]]],
+  v: Int,
+  marks: Array[Array[Int]],
+  acc: List[Int],
+) -> (List[Int], Array[Array[Int]]) {
+  elements match {
+    [] -> (acc, marks)
+    [e, ..rest] -> {
+      (acc1, marks1) = fresh(Table.at(members, e), v, marks, acc)
+      fresh_members(rest, members, v, marks1, acc1)
+    }
+  }
+}
+
+# Writes the weight of each element that one of `vs` is in.
+fn with_weights(
+  vs: List[Int],
+  elements: Array[Array[List[Int]]],
+  weights: Array[Array[Int]],
+  outside: Array[Array[Int]],
+) -> Array[Array[Int]] {
+  vs.fold(
+    outside,
+    |t, v| Table.at(elements, v).fold(t, |t1, e| Table.set(t1, e, Table.at(weights, e))),
+  )
+}
+
+# Subtracts the size of each of `vs` from the elements it is in.
+fn less_sizes(
+  vs: List[Int],
+  elements: Array[Array[List[Int]]],
+  sizes: Array[Int],
+  outside: Array[Array[Int]],
+) -> Array[Array[Int]] {
+  vs.fold(outside, |t, v| {
+    size = size_of(sizes, v)
+    Table.at(elements, v).fold(t, |t1, e| Table.set(t1, e, Table.at(t1, e) - size))
+  })
+}
+
+# Puts each of the variables `rest` into the element `v`, whose weight is `weight`. `left` is the
+# weight of all variables that are not eliminated yet.
+fn updated(
+  rest: List[Int],
+  v: Int,
+  weight: Int,
+  left: Int,
+  sizes: Array[Int],
+  outside: Array[Array[Int]],
+  marks: Array[Array[Int]],
+  least: Int,
+  buckets: Array[Array[List[Int]]],
+  degrees: Array[Array[Int]],
+  variables: Array[Array[List[Int]]],
+  elements: Array[Array[List[Int]]],
+) -> (Int, Array[Array[List[Int]]], Array[Array[Int]], Array[Array[List[Int]]], Array[Array[List[Int]]]) {
+  rest match {
+    [] -> (least, buckets, degrees, variables, elements)
+    [u, ..rest1] -> {
+      # What the new element covers does not need to be listed any more.
+      around = Table.at(elements, u).filter(|e| Table.at(outside, e) > 0)
+      near = Table.at(variables, u).filter(|w| Table.at(marks, w) != v)
+      size = size_of(sizes, u)
+      inside = weight - size
+      seen = around.fold(weight_of(near, sizes, inside), |sum, e| sum + Table.at(outside, e))
+      old = Table.at(degrees, u)
+      # Bounds from above. `seen` counts a variable once for each element that it shares with `u`, so
+      # it can be more than all variables that are left.
+      degree = Int.min(seen, Int.min(inside + old, left - size))
+      updated(
+        rest1,
+        v,
+        weight,
+        left,
+        sizes,
+        outside,
+        marks,
+        Int.min(least, degree),
+        if degree == old { buckets } else { Table.push(buckets, degree, u) },
+        Table.set(degrees, u, degree),
+        Table.set(variables, u, near),
+        Table.set(elements, u, [v, ..around]),
+      )
+    }
+  }
+}

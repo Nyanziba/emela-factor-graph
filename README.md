@@ -1,5 +1,99 @@
-# emela-factor-graph
+# factor-graph
 
-たくさんの測定から、位置や姿勢をまとめて求める [Emela](https://github.com/emela-lang/emela) のライブラリです。
+位置や姿勢を、たくさんの測定からまとめて求める Pome です。今は平面（2D）の姿勢の因子があります。
 
-まだ作り始めたところです。作るものと順番は [SPEC.md](SPEC.md) にあります。
+```emela
+import FactorGraph.Optimizer
+import FactorGraph.Optimizer.{DEFAULT_OPTIONS}
+import FactorGraph.Planar
+import FactorGraph.Variables
+import Lie.Se2
+import Linalg.Mat3
+
+forward = |x: Float| Se2.from_xy_angle(x, 0.0, 0.0)
+poses = Variables.of_kind(0, [forward(0.0), forward(1.0), forward(2.0)])
+information = Mat3.identity()
+factors = [
+  Planar.prior(|s| s, poses.key(0), Se2.identity(), information),
+  Planar.between(|s| s, poses.key(0), poses.key(1), forward(1.0), information),
+  Planar.between(|s| s, poses.key(1), poses.key(2), forward(1.0), information),
+  Planar.between(|s| s, poses.key(0), poses.key(2), forward(1.7), information),
+]
+solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
+# solution.state の x は 0、0.9、1.8
+```
+
+- 答えを決めるだけの測定がないときは、`Open` で失敗し、決まらない変数を 1 つ教えます
+- 新しいセンサーは、ズレ（残差）を計算する関数を書けば足せます。微分は `Factor.from_residual` が求めます。例は [factor.emel](src/factor.emel) の先頭と [optimizer_test.emel](test/optimizer_test.emel) にあります
+
+## 手で解く
+
+上の例を、x だけで手で解きます。ロボットは 1 m ずつ 2 回進んだつもりですが、最初の位置から直接測ると、2 m ではなく 1.7 m でした。
+
+### 1. ズレを数える
+
+今の値は `x0 = 0`、`x1 = 1`、`x2 = 2` です。
+
+| 因子 | 測った値 | ズレ |
+|---|---|---|
+| 最初の位置 | `x0` は 0 | 0 |
+| 1 歩目 | `x1 - x0` は 1 | 0 |
+| 2 歩目 | `x2 - x1` は 1 | 0 |
+| 直接測った距離 | `x2 - x0` は 1.7 | 0.3 |
+
+ズレの 2 乗の合計は 0.09 です。これが一番小さくなるように、3 つの位置を `d0`、`d1`、`d2` だけ動かします。
+
+### 2. 式を立てる
+
+合計が一番小さい所では、どの変数を動かしても合計が増えません。変数ごとに、その条件を式にします。
+
+```text
+ 3 d0 -   d1 -   d2 =  0.3
+ - d0 + 2 d1 -   d2 =  0
+ - d0 -   d1 + 2 d2 = -0.3
+```
+
+左の `3` は、`x0` に因子が 3 つ付いていることを表します。`-1` は、2 つの変数が因子でつながっていることを表します。つながっていない変数の所は 0 です。大きい地図では、ほとんどが 0 になります。
+
+### 3. 1 つずつ消す
+
+`d0` を 1 行目から求めて、残りの 2 行に入れます。
+
+```text
+d0 = (0.3 + d1 + d2) / 3
+
+ 5/3 d1 - 4/3 d2 =  0.1
+-4/3 d1 + 5/3 d2 = -0.2
+```
+
+`d0` が消えました。残った 2 行の数が変わったのは、`d0` が持っていた情報を `d1` と `d2` に渡したからです。続けて `d1` を消します。
+
+```text
+d1 = 0.06 + 0.8 d2
+
+0.6 d2 = -0.12
+```
+
+### 4. 逆の順に戻る
+
+```text
+d2 = -0.2
+d1 = 0.06 + 0.8 × (-0.2) = -0.1
+d0 = (0.3 - 0.1 - 0.2) / 3 = 0
+```
+
+位置は 0、0.9、1.8 になります。0.3 のズレを 3 つの因子が 0.1 ずつ分け合い、合計は 0.09 から 0.03 に減りました。
+
+### プログラムとの対応
+
+| 手で解いたこと | ファイル |
+|---|---|
+| ズレと、式の数を求める | `planar.emel`、`factor.emel`、`quadratic.emel` |
+| どの変数から消すか決める | `ordering.emel` |
+| 誰が誰に情報を渡すかを決める | `structure.emel` |
+| 消して、逆の順に戻る | `elimination.emel` |
+| 動かして、小さくならなければ歩幅を縮める | `optimizer.emel` |
+
+角度があると、式は今の値の近くでだけ正しくなります。そのため、動かしたあとに 1 からやり直し、合計が減らなくなるまで繰り返します。
+
+消す順番で、手間が変わります。変数を消すと、その相手どうしが新しくつながるからです。相手の少ない変数から消すと、増えるつながりが少なく済みます。

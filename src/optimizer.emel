@@ -1,0 +1,189 @@
+# The search for the state with the least sum of costs.
+#
+# ```emela
+# import FactorGraph.Optimizer
+# import FactorGraph.Optimizer.{DEFAULT_OPTIONS}
+#
+# solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
+# solution.state
+# ```
+#
+# Each iteration replaces the costs by quadratic functions, and goes to their minimum (the
+# Gauss-Newton method). When that makes the sum larger, the state is kept, and the step is made
+# shorter by a damping of the diagonal (the Levenberg-Marquardt method) until the sum gets smaller.
+# The damping goes away again as steps succeed.
+
+import Elimination
+import Elimination.{Solved, System, Undetermined}
+import Factor.{Factor}
+import Quadratic
+import Structure
+import Structure.{Structure}
+import Variables.{Key, Kind, State}
+
+## When to stop. An iteration has to make the sum of costs smaller by the part `tolerance` of it, and
+## by `least_change`, to go on. A cost is a square measured in variances, so `least_change` does not
+## depend on units. It ends the search when the measurements fit exactly and the sum is only
+## rounding error.
+pub type Options(iterations: Int, tolerance: Float, least_change: Float)
+  derive Eq, Show
+
+pub const DEFAULT_OPTIONS = Options(iterations: 50, tolerance: 1.0e-6, least_change: 1.0e-12)
+
+## Why the optimization stopped.
+pub enum Reason {
+  ## The sum of costs does not get smaller any more.
+  Converged
+  ## The limit of `Options.iterations`.
+  OutOfIterations
+  ## No step makes the sum of costs smaller, however short, although the factors promise it. Their
+  ## derivatives are wrong, or a cost is not a number.
+  Stuck
+}
+  derive Eq, Show
+
+## The state found, its sum of costs, and the number of linear systems solved.
+pub type Solution[S](state: S, cost: Float, iterations: Int, reason: Reason)
+  derive Eq, Show
+
+## The factors do not say where this variable is. It has no factor, or its whole group can move
+## without changing any cost, as poses do without a prior.
+pub error Open(key: Key) derive Eq, Show
+
+# The damping after the first step that failed, relative to the diagonal, and the factors by which
+# it changes. Under `LEAST_DAMPING` it is 0. From `SHORT_STEPS` on, it decides the length of the
+# step more than the factors do. Over `LARGEST_DAMPING` there is no hope.
+const FIRST_DAMPING = 1.0e-4
+const DAMPING_UP = 10.0
+const DAMPING_DOWN = 0.1
+const LEAST_DAMPING = 1.0e-7
+const SHORT_STEPS = 1.0
+const LARGEST_DAMPING = 1.0e12
+
+## Optimizes from the state `start`. A defect if a factor names a variable that `start` does not
+## have, or the same one twice.
+pub fn optimize[S: State](start: S, factors: List[Factor[S]], options: Options) -> Solution[S]
+  fails Open {
+  kinds = start.kinds()
+  sizes = kinds.flat_map(|k| {
+    size = Quadratic.tiles_for(k.dimension)
+    List.range(0, k.count).map(|_| size)
+  })
+  structure = Structure.analyze(sizes, factors.map(|f| numbered(kinds, f.keys)))
+  (system, cost) = linearized(structure, factors, start)
+  first = Solution(state: start, cost:, iterations: 0, reason: OutOfIterations)
+  iterate(structure, factors, options, first, system, 0.0)
+}
+
+fn numbered(kinds: List[Kind], keys: List[Key]) -> List[Int] {
+  numbers = keys.map(|k| number(kinds, k, 0))
+  if has_repeated(numbers) {
+    panic("Optimizer.optimize was given a factor with the same variable twice: #{keys}")
+  }
+  numbers
+}
+
+fn has_repeated(numbers: List[Int]) -> Bool {
+  numbers match {
+    []          -> False
+    [n, ..rest] -> rest.any(|m| m == n) || has_repeated(rest)
+  }
+}
+
+fn number(kinds: List[Kind], key: Key, first: Int) -> Int {
+  kinds match {
+    [k, ..rest] -> if k.id == key.kind && key.index < k.count {
+      first + key.index
+    } else {
+      number(rest, key, first + k.count)
+    }
+    [] -> panic("Optimizer.optimize was given a factor of #{key}, which is not in the state")
+  }
+}
+
+fn linearized[S](structure: Structure, factors: List[Factor[S]], state: S) -> (System, Float) {
+  parts = factors.map(|f| (f.linearize)(state))
+  (Elimination.fill(structure, parts), parts.fold(0.0, |acc, q| acc + q.cost))
+}
+
+fn iterate[S: State](
+  structure: Structure,
+  factors: List[Factor[S]],
+  options: Options,
+  best: Solution[S],
+  system: System,
+  damping: Float,
+) -> Solution[S] fails Open {
+  if best.iterations >= options.iterations {
+    best
+  } else {
+    next = Solution(iterations: best.iterations + 1, ..best)
+    Elimination.solve(system, damping) match {
+      Undetermined(tile) where best.iterations == 0 -> {
+        fail Open(key: key_of(best.state.kinds(), tile))
+      }
+      Undetermined(_) -> retry(structure, factors, options, next, system, damping)
+      Solved(delta) -> {
+        # The system was filled with `g`, and the minimum is where `H * d` is `-g`.
+        (state, _) = best.state.moved_by(delta.map(|d| d.neg()))
+        (system1, cost) = linearized(structure, factors, state)
+        enough = Float.max(options.tolerance * best.cost, options.least_change)
+        if cost <= best.cost {
+          found = Solution(state:, cost:, ..next)
+          if best.cost - cost <= enough && damping == 0.0 {
+            Solution(reason: Converged, ..found)
+          } else {
+            iterate(structure, factors, options, found, system1, lowered(damping))
+          }
+        } else {
+          if cost - best.cost <= enough && damping < SHORT_STEPS {
+            # A long step gives the same sum up to rounding. A short one always does, which says
+            # nothing.
+            if damping == 0.0 {
+              Solution(reason: Converged, ..next)
+            } else {
+              iterate(structure, factors, options, next, system, lowered(damping))
+            }
+          } else {
+            retry(structure, factors, options, next, system, damping)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn lowered(damping: Float) -> Float {
+  if damping * DAMPING_DOWN < LEAST_DAMPING { 0.0 } else { damping * DAMPING_DOWN }
+}
+
+fn retry[S: State](
+  structure: Structure,
+  factors: List[Factor[S]],
+  options: Options,
+  best: Solution[S],
+  system: System,
+  damping: Float,
+) -> Solution[S] fails Open {
+  damping1 = if damping == 0.0 { FIRST_DAMPING } else { damping * DAMPING_UP }
+  if damping1 > LARGEST_DAMPING {
+    Solution(reason: Stuck, ..best)
+  } else {
+    iterate(structure, factors, options, best, system, damping1)
+  }
+}
+
+# The variable that the tile numbered `tile` belongs to.
+fn key_of(kinds: List[Kind], tile: Int) -> Key {
+  kinds match {
+    [k, ..rest] -> {
+      size = Quadratic.tiles_for(k.dimension)
+      if tile < k.count * size {
+        Key(kind: k.id, index: tile / size, dimension: k.dimension)
+      } else {
+        key_of(rest, tile - k.count * size)
+      }
+    }
+    [] -> panic("Optimizer: there is no variable with the tile #{tile}")
+  }
+}

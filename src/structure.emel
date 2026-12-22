@@ -1,0 +1,302 @@
+# Which tiles the factorization has, worked out once from which factor touches which variable. The
+# numbers change from one iteration to the next, but this does not.
+#
+# The matrix of the linear system has a row and a column of tiles for each tile of each variable,
+# placed in the order of elimination. The columns are cut into fronts: runs of columns with nearly
+# the same rows below them. A front is eliminated as one dense block, and what is left of it is
+# added into a later front, its parent. The fronts form a forest, listed with the children before
+# the parents, so a stack is enough to walk it in either direction.
+
+import Ordering
+import Ordering.{Step}
+import Std.Array
+import Std.Array.{Array}
+import Table
+
+## A tile or a vector of a factor: the number of the factor, and the place in its list. `turned` when
+## the lower triangle of the matrix needs its transpose.
+pub type Part(factor: Int, index: Int, turned: Bool)
+  derive Eq, Show
+
+## A tile of the matrix: its row, and the parts that add up to it.
+pub type Cell(row: Int, parts: List[Part])
+  derive Eq, Show
+
+## A column that a front eliminates: its cells from the diagonal down, and the vectors that add up
+## to its right side.
+pub type Pivot(cells: List[Cell], loads: List[Part])
+  derive Eq, Show
+
+## `rows` holds the places of all rows of the front in increasing order. The first ones are those of
+## the pivots. `children` counts the fronts that are added into this one.
+pub type Front(pivots: List[Pivot], rows: List[Int], children: Int)
+  derive Eq, Show
+
+## The fronts, with the children before the parents. The tiles of the variables, taken in the order
+## of the variables, are at `places` in the order of elimination.
+pub type Structure(fronts: List[Front], places: List[Int])
+  derive Eq, Show
+
+## The structure for variables of `sizes` tiles, and factors that touch the variables listed in
+## `cliques`. A factor gives the lower triangle of its own matrix row after row, and its own vector,
+## with the tiles of its variables in the order listed.
+pub fn analyze(sizes: List[Int], cliques: List[List[Int]]) -> Structure {
+  sizes1 = Array.from_list(sizes)
+  steps = Ordering.minimum_degree(sizes1, cliques)
+  groups = grouped(sizes1, steps)
+  starts = started(groups.flat_map(|g| g.members), sizes1, 0, Table.repeat(0, sizes1.size()))
+  places = cliques.map(|clique| clique.flat_map(|v| tiles_of(sizes1, starts, v)))
+  total = sizes.fold(0, |a, b| a + b)
+  slots = slots_of(places, 0, Table.repeat([], total))
+  loads = loads_of(places, 0, Table.repeat([], total))
+  Structure(
+    fronts: fronts_from(groups, sizes1, starts, 0, slots, loads, []),
+    places: List.range(0, sizes1.size()).flat_map(|v| tiles_of(sizes1, starts, v)),
+  )
+}
+
+fn tiles_of(sizes: Array[Int], starts: Array[Array[Int]], variable: Int) -> List[Int] {
+  start = Table.at(starts, variable)
+  List.range(start, start + size_of(sizes, variable))
+}
+
+fn size_of(sizes: Array[Int], variable: Int) -> Int {
+  sizes.get(variable) match {
+    Some(n) -> n
+    None    -> panic("Structure: there is no variable #{variable}")
+  }
+}
+
+# The variables that one front eliminates, first to last, and the ones in the rows below.
+type Group(members: List[Int], below: List[Int], children: Int)
+
+# A child joins the front of its parent when it has the same rows below, or nearly so. Its missing
+# tiles are then held as zeros. This costs a few multiplications, but a front costs more. The limits
+# are the tiles missing from each column of the child, and the columns of the front.
+const MOST_MISSING = 4
+const MOST_PIVOTS = 16
+
+fn grouped(sizes: Array[Int], steps: List[Step]) -> List[Group] {
+  n = sizes.size()
+  first = steps match {
+    [s, ..] -> s
+    []      -> Step(variable: 0, neighbors: [], weight: 0)
+  }
+  by_variable = steps.fold(Table.repeat(first, n), |t, s| Table.set(t, s.variable, s))
+  ranks = ranked(steps, n, Table.repeat(0, n))
+  roots = steps.filter(|s| s.neighbors.is_empty()).map(|s| s.variable)
+  children = steps.fold(
+    Table.repeat([], n),
+    |t, s| s.neighbors match {
+      [] -> t
+      [u, ..us] -> {
+        # The parent is the first neighbor to be eliminated after it.
+        parent = us.fold(u, |a, b| if Table.at(ranks, b) < Table.at(ranks, a) { b } else { a })
+        Table.push(t, parent, s.variable)
+      }
+    },
+  )
+  groups_from(roots, sizes, by_variable, children, [])
+}
+
+# The place of each variable in the order of elimination. `steps` starts from the last.
+fn ranked(steps: List[Step], rank: Int, ranks: Array[Array[Int]]) -> Array[Array[Int]] {
+  steps match {
+    []          -> ranks
+    [s, ..rest] -> ranked(rest, rank - 1, Table.set(ranks, s.variable, rank))
+  }
+}
+
+# Parents before children, so that the result has the children first.
+fn groups_from(
+  pending: List[Int],
+  sizes: Array[Int],
+  steps: Array[Array[Step]],
+  children: Array[Array[List[Int]]],
+  done: List[Group],
+) -> List[Group] {
+  pending match {
+    [] -> done
+    [v, ..rest] -> {
+      top = Table.at(steps, v)
+      size = size_of(sizes, v)
+      (members, others) = absorbed(
+        Table.at(children, v),
+        sizes,
+        steps,
+        children,
+        size,
+        size + top.weight,
+        [v],
+        [],
+      )
+      group = Group(members:, below: top.neighbors, children: others.length())
+      groups_from(others.append(rest), sizes, steps, children, [group, ..done])
+    }
+  }
+}
+
+# `pivots` and `rows` are the tiles of the front so far. A child stands before its parent in
+# `members`.
+fn absorbed(
+  candidates: List[Int],
+  sizes: Array[Int],
+  steps: Array[Array[Step]],
+  children: Array[Array[List[Int]]],
+  pivots: Int,
+  rows: Int,
+  members: List[Int],
+  others: List[Int],
+) -> (List[Int], List[Int]) {
+  candidates match {
+    [] -> (members, others)
+    [c, ..rest] -> {
+      missing = rows - Table.at(steps, c).weight
+      if missing == 0 || missing <= MOST_MISSING && pivots < MOST_PIVOTS {
+        size = size_of(sizes, c)
+        candidates1 = Table.at(children, c).append(rest)
+        members1 = [c, ..members]
+        absorbed(candidates1, sizes, steps, children, pivots + size, rows + size, members1, others)
+      } else {
+        absorbed(rest, sizes, steps, children, pivots, rows, members, [c, ..others])
+      }
+    }
+  }
+}
+
+# The place of the first tile of each variable.
+fn started(
+  variables: List[Int],
+  sizes: Array[Int],
+  next: Int,
+  starts: Array[Array[Int]],
+) -> Array[Array[Int]] {
+  variables match {
+    []          -> starts
+    [v, ..rest] -> started(rest, sizes, next + size_of(sizes, v), Table.set(starts, v, next))
+  }
+}
+
+# A tile of a factor in the column that it goes to.
+type Slot(row: Int, part: Part)
+
+# `places` holds the places of the tiles of each factor. The slots of each column are listed from
+# the last factor.
+fn slots_of(
+  places: List[List[Int]],
+  factor: Int,
+  slots: Array[Array[List[Slot]]],
+) -> Array[Array[List[Slot]]] {
+  places match {
+    []            -> slots
+    [own, ..rest] -> slots_of(rest, factor + 1, triangle(own, [], factor, 0, slots))
+  }
+}
+
+# `above` holds the places before the first of `places`, and `index` counts the tiles of the factor.
+fn triangle(
+  places: List[Int],
+  above: List[Int],
+  factor: Int,
+  index: Int,
+  slots: Array[Array[List[Slot]]],
+) -> Array[Array[List[Slot]]] {
+  places match {
+    [] -> slots
+    [row, ..rest] -> {
+      above1 = above.append([row])
+      slots1 = row_of_slots(row, above1, factor, index, slots)
+      triangle(rest, above1, factor, index + above1.length(), slots1)
+    }
+  }
+}
+
+fn row_of_slots(
+  row: Int,
+  columns: List[Int],
+  factor: Int,
+  index: Int,
+  slots: Array[Array[List[Slot]]],
+) -> Array[Array[List[Slot]]] {
+  columns match {
+    [] -> slots
+    [column, ..rest] -> {
+      turned = row < column
+      part = Part(factor:, index:, turned:)
+      slots1 = if turned {
+        Table.push(slots, row, Slot(row: column, part:))
+      } else {
+        Table.push(slots, column, Slot(row:, part:))
+      }
+      row_of_slots(row, rest, factor, index + 1, slots1)
+    }
+  }
+}
+
+# The same for the vectors of the factors.
+fn loads_of(
+  places: List[List[Int]],
+  factor: Int,
+  loads: Array[Array[List[Part]]],
+) -> Array[Array[List[Part]]] {
+  places match {
+    []            -> loads
+    [own, ..rest] -> loads_of(rest, factor + 1, row_of_loads(own, factor, 0, loads))
+  }
+}
+
+fn row_of_loads(
+  places: List[Int],
+  factor: Int,
+  index: Int,
+  loads: Array[Array[List[Part]]],
+) -> Array[Array[List[Part]]] {
+  places match {
+    [] -> loads
+    [place, ..rest] -> {
+      loads1 = Table.push(loads, place, Part(factor:, index:, turned: False))
+      row_of_loads(rest, factor, index + 1, loads1)
+    }
+  }
+}
+
+fn fronts_from(
+  groups: List[Group],
+  sizes: Array[Int],
+  starts: Array[Array[Int]],
+  first: Int,
+  slots: Array[Array[List[Slot]]],
+  loads: Array[Array[List[Part]]],
+  done: List[Front],
+) -> List[Front] {
+  groups match {
+    [] -> done.reverse()
+    [g, ..rest] -> {
+      after = g.members.fold(first, |acc, v| acc + size_of(sizes, v))
+      own = List.range(first, after)
+      below = g.below.flat_map(|v| tiles_of(sizes, starts, v)).sort()
+      front = Front(
+        pivots: own.map(|column| pivot(column, slots, loads)),
+        rows: own.append(below),
+        children: g.children,
+      )
+      fronts_from(rest, sizes, starts, after, slots, loads, [front, ..done])
+    }
+  }
+}
+
+fn pivot(column: Int, slots: Array[Array[List[Slot]]], loads: Array[Array[List[Part]]]) -> Pivot {
+  own = Table.at(slots, column).reverse().sort_by(|a, b| Ord.compare(a.row, b.row))
+  # The diagonal is always there, even when no factor touches the variable.
+  Pivot(cells: cells_from(own, column, [], []), loads: Table.at(loads, column).reverse())
+}
+
+fn cells_from(slots: List[Slot], row: Int, parts: List[Part], done: List[Cell]) -> List[Cell] {
+  slots match {
+    [s, ..rest] where s.row == row -> cells_from(rest, row, [s.part, ..parts], done)
+    [s, ..rest] -> {
+      cells_from(rest, s.row, [s.part], [Cell(row:, parts: parts.reverse()), ..done])
+    }
+    []                             -> [Cell(row:, parts: parts.reverse()), ..done].reverse()
+  }
+}

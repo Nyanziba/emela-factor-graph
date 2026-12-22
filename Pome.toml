@@ -1,0 +1,16 @@
+[pome]
+name = "github.com/Nyanziba/emath/factor-graph"
+version = "0.1.0"
+emela = "0.29.2"
+
+[dependencies]
+"github.com/Nyanziba/emath/autodiff" = "v0.1.0"
+"github.com/Nyanziba/emath/lie" = "v0.1.0"
+"github.com/Nyanziba/emath/linalg" = "v0.1.0"
+"github.com/Nyanziba/x/math" = "v0.1.0"
+
+[replace]
+"github.com/Nyanziba/emath/autodiff" = { path = "../autodiff" }
+"github.com/Nyanziba/emath/lie" = { path = "../lie" }
+"github.com/Nyanziba/emath/linalg" = { path = "../linalg" }
+"github.com/Nyanziba/x/math" = { path = "../../emela-x/math" }
