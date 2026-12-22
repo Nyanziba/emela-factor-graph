@@ -41,6 +41,16 @@ pub fn from_jacobians(
   )
 }
 
+## The function times `weight`. The diagonal of the numbers that were filled up is scaled too, which
+## changes no solution.
+pub fn scaled(q: Quadratic, weight: Float) -> Quadratic {
+  Quadratic(
+    tiles: q.tiles.map(|t| t.scale(weight)),
+    vectors: q.vectors.map(|v| v.scale(weight)),
+    cost: q.cost * weight,
+  )
+}
+
 # `above` holds the Jacobians of the variables before the first of `parts`, the last one first.
 fn tile_rows(
   parts: List[(Matrix[Float], Matrix[Float], Vector[Float])],

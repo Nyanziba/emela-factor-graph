@@ -1,0 +1,141 @@
+# The search for the state when some of the measurements are false, by graduated non-convexity (Yang
+# et al. 2020) with the truncated least squares cost.
+#
+# ```emela
+# import FactorGraph.Gnc
+# import FactorGraph.Gnc.{Suspect}
+# import FactorGraph.Optimizer.{DEFAULT_OPTIONS}
+# import FactorGraph.Robust
+#
+# # The odometry is never false, but a loop closure may be.
+# suspects = loops.map(|f| Suspect(factor: f, limit: Robust.limit_99(3)))
+# result = Gnc.optimize(poses, odometry, suspects, DEFAULT_OPTIONS)
+# result.weights
+# ```
+#
+# A suspect should cost no more than its limit, however false it is: that is, it should be left out
+# when it costs more. Minimizing this directly gets caught by whatever the start looks like. So the
+# search begins with a cost that has almost no such limit, and turns it into the true one step by
+# step. On the way, each suspect has a weight between 0 and 1, and in the end it is one of the two.
+#
+# The paper begins with a solution that believes all suspects. In a pose graph, false ones can fold
+# that solution so far that it never opens again. Here the first weights come from the start, where
+# the odometry still holds the poses together.
+#
+# This finds the best state often, not always. It depends on limits that are right: if the
+# information matrices are too small, false measurements look possible, and some are kept. On good
+# data, the sum of costs is about the numbers measured minus the numbers found.
+
+import Factor.{Factor}
+import Math
+import Optimizer
+import Optimizer.{Open, Options, OutOfIterations, Reason}
+import Quadratic
+import Variables.{State}
+
+## A factor that may be false. It is when its cost is over `limit`; see `Robust.limit_99`.
+pub type Suspect[S](factor: Factor[S], limit: Float)
+
+## The state found, and the weight of each suspect: 1 when it was used, and 0 when it was left out.
+## `cost` is the sum over the factors that were used. `rounds` counts the times that the weights
+## were set. When `reason` is `OutOfIterations`, a weight can be between 0 and 1.
+pub type Consensus[S](state: S, cost: Float, weights: List[Float], rounds: Int, reason: Reason)
+  derive Eq, Show
+
+# The factor by which `sharpness` grows, as in the paper.
+const GROWTH = 1.4
+const MOST_ROUNDS = 100
+
+# The states on the way only have to be good enough to tell which suspects are false.
+const ON_THE_WAY = Options(iterations: 10, tolerance: 1.0e-2, least_change: 1.0e-12)
+
+## Optimizes from the state `start` with all of `trusted`, and those of `suspects` that agree with
+## them and with each other. `Open` if the factors that are used do not determine a variable. This
+## also happens when all that is known of it was found to be false.
+pub fn optimize[S: State](
+  start: S,
+  trusted: List[Factor[S]],
+  suspects: List[Suspect[S]],
+  options: Options,
+) -> Consensus[S] fails Open {
+  costs = costs_of(suspects, start)
+  sharpness = List.zip(costs, suspects).fold(None, |acc, (cost, s)| {
+    if 2.0 * cost <= s.limit {
+      acc
+    } else {
+      own = s.limit / (2.0 * cost - s.limit)
+      acc match {
+        Some(m) -> Some(Float.min(m, own))
+        None    -> Some(own)
+      }
+    }
+  })
+  # Without a suspect that costs too much, any value gives weights near 1.
+  sharpen(trusted, suspects, options, start, costs, sharpness.or(1.0), 1)
+}
+
+fn sharpen[S: State](
+  trusted: List[Factor[S]],
+  suspects: List[Suspect[S]],
+  options: Options,
+  state: S,
+  costs: List[Float],
+  sharpness: Float,
+  rounds: Int,
+) -> Consensus[S] fails Open {
+  weights = List.zip(costs, suspects).map(|(cost, s)| weight(cost, s.limit, sharpness))
+  used = List.zip(suspects, weights).filter_map(
+    |(s, w)| if w == 0.0 {
+      None
+    } else if w == 1.0 {
+      Some(s.factor)
+    } else {
+      Some(weighted(s.factor, w))
+    },
+  )
+  settled = weights.all(|w| w == 0.0 || w == 1.0)
+  found = Optimizer.optimize(
+    state,
+    trusted.append(used),
+    if settled { options } else { ON_THE_WAY },
+  )
+  costs1 = costs_of(suspects, found.state)
+  agrees = settled
+    && List.zip(costs1, List.zip(suspects, weights)).all(
+      |(cost, (s, w))| (cost <= s.limit) == (w == 1.0),
+    )
+  if agrees || rounds >= MOST_ROUNDS {
+    Consensus(
+      state: found.state,
+      cost: found.cost,
+      weights:,
+      rounds:,
+      reason: if agrees { found.reason } else { OutOfIterations },
+    )
+  } else {
+    sharpen(trusted, suspects, options, found.state, costs1, sharpness * GROWTH, rounds + 1)
+  }
+}
+
+fn costs_of[S](suspects: List[Suspect[S]], state: S) -> List[Float] {
+  suspects.map(|s| (s.factor.linearize)(state).cost)
+}
+
+fn weighted[S](factor: Factor[S], weight: Float) -> Factor[S] {
+  Factor(keys: factor.keys, linearize: |state| {
+    Quadratic.scaled((factor.linearize)(state), weight)
+  })
+}
+
+## The weight of a suspect with the cost `cost`. `sharpness` is `mu` of the paper. When it is near
+## 0, the weight falls slowly around `limit`. When it is large, it drops from 1 to 0 there.
+pub fn weight(cost: Float, limit: Float, sharpness: Float) -> Float {
+  if cost * (sharpness + 1.0) <= sharpness * limit {
+    1.0
+  } else if cost * sharpness >= (sharpness + 1.0) * limit {
+    0.0
+  } else {
+    w = Math.sqrt(limit / cost * sharpness * (sharpness + 1.0)) - sharpness
+    Float.max(0.0, Float.min(1.0, w))
+  }
+}

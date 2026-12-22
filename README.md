@@ -26,6 +26,24 @@ solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
 - 答えを決めるだけの測定がないときは、`Open` で失敗し、決まらない変数を 1 つ教えます
 - 新しいセンサーは、ズレ（残差）を計算する関数を書けば足せます。微分は `Factor.from_residual` が求めます。例は [factor.emel](src/factor.emel) の先頭と [optimizer_test.emel](test/optimizer_test.emel) にあります
 
+## 間違った測定
+
+「前に来た場所だ」という判定（ループ）は、似た景色で間違うことがあります。1 本の間違いで、地図全体が折れます。
+
+```emela
+import FactorGraph.Gnc
+import FactorGraph.Gnc.{Suspect}
+import FactorGraph.Robust
+
+suspects = loops.map(|f| Suspect(factor: f, limit: Robust.limit_99(3)))
+result = Gnc.optimize(poses, odometry, suspects, DEFAULT_OPTIONS)
+# result.weights は、使ったループが 1、捨てたループが 0
+```
+
+`limit` は、本物の測定なら 100 本に 99 本が超えない値です。この線は、情報行列（誤差の見積もり）が正しいときだけ正しく働きます。見積もりが甘いと、間違いも「ありえる範囲」に入ります。間違いのないデータを解いて、ズレの合計が「測った数の個数 − 求めた数の個数」に近いかを確かめてください。
+
+少しずれた測定が混ざるだけなら、`Robust.huber` で因子を包むほうが軽く済みます。
+
 ## 手で解く
 
 上の例を、x だけで手で解きます。ロボットは 1 m ずつ 2 回進んだつもりですが、最初の位置から直接測ると、2 m ではなく 1.7 m でした。
