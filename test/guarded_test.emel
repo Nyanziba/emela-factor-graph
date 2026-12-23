@@ -444,18 +444,21 @@ fn two_that_do_not_agree_are_no_sign_in_an_unknown_place_either() {
 
 @test
 fn very_precise_suspects_do_not_open_the_graph() {
-  # Next to one closure that is measured to 0.1 mm, or two to 3 mm, nothing is left of the first pose
-  # but rounding.
-  lap = walked(unknown_place(), 1, 22, |_| [])
-  [(1, 1.0e8), (2, 1.0e5)].each(|(count, information)| {
-    map = updated(lap, 22, List.range(0, count).map(|_| seen(Se2.identity(), information)))
-    assert !Guarded.used(map).any(|u| u)
-    assert estimate(map).to_list().length() == 23
-    assert Guarded.needs_review(map) == (count == 2)
-    same = Guarded.reviewed(map)
-    assert !Guarded.used(same).any(|u| u)
-    assert estimate(same) == estimate(map)
-    assert !Guarded.needs_review(same)
+  # Next to a step that is measured to 1 mm, what is known of the first pose counts as rounding. So
+  # each of the two is turned away, and a review that takes both has no answer. With only two poses,
+  # this holds in whatever order they are eliminated.
+  precise = Suspect(factor: between(0, 1, step(0), 1.0e6), limit: Robust.limit_9999(3))
+  assert Guarded.used(updated(unknown_place(), 1, [precise])) == [False]
+  map = updated(unknown_place(), 1, [precise, precise])
+  assert Guarded.used(map) == [False, False]
+  assert estimate(map).to_list().length() == 2
+  assert Guarded.needs_review(map)
+  # The second review has only one start.
+  same = Guarded.reviewed(map)
+  [same, Guarded.reviewed(same)].each(|m| {
+    assert Guarded.used(m) == [False, False]
+    assert estimate(m) == estimate(map)
+    assert !Guarded.needs_review(m)
   })
 }
 
@@ -690,8 +693,7 @@ fn a_review_keeps_the_turns_that_the_odometry_lost() {
   assert Guarded.used(Guarded.reviewed(map)).drop(15) == [False, True, True, True, True, True]
 }
 
-# Three false ones that agree with each other come before good ones. From the trusted factors alone, a
-# review finds one false and two good ones. That is worse than the three that are in use.
+# Three false ones that agree with each other come before good ones.
 fn three_and_then_good_ones(k: Int) -> List[Suspect[Variables[Se2[Float]]]] {
   (wrong, right) = (Se2.from_xy_angle(1.5, 1.0, -0.3), Se2.from_xy_angle(-1.0, 0.5, 0.1))
   if k < 21 { [] } else { [loop_at(k - 20, shifted(k - 20, if k < 24 { wrong } else { right }))] }
@@ -699,7 +701,8 @@ fn three_and_then_good_ones(k: Int) -> List[Suspect[Variables[Se2[Float]]]] {
 
 @test
 fn a_review_starts_from_the_two_that_agree() {
-  # How well the first pose is known does not matter.
+  # From the trusted factors alone, a review finds one false and two good ones. That is worse than the
+  # three that are in use. How well the first pose is known does not matter.
   [updated(nothing(), 0, []), unknown_place()].each(|start| {
     map = walked(start, 1, 28, three_and_then_good_ones)
     assert Guarded.used(map) == List.range(0, 7).map(|n| n < 3)
@@ -709,7 +712,8 @@ fn a_review_starts_from_the_two_that_agree() {
 
 @test
 fn a_review_at_the_end_starts_from_the_two_that_agree_too() {
-  # The first review changes nothing, and one more good one is not enough for the next sign.
+  # The first review changes nothing, and one more good one is not enough for the next sign. From the
+  # trusted factors alone, a review finds the three false ones again.
   same = Guarded.reviewed(walked(nothing(), 0, 26, three_and_then_good_ones))
   assert Guarded.used(same) == [True, True, True, False, False]
   map = walked(same, 26, 27, three_and_then_good_ones)

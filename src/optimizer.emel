@@ -50,7 +50,8 @@ pub type Solution[S](state: S, cost: Float, iterations: Int, reason: Reason)
 ## without changing any cost, as poses do without a prior.
 ##
 ## An update of `Incremental` or `Guarded` also fails so if the cost of a factor is not finite. Then
-## `key` is the first variable of this factor.
+## `key` is the first variable of this factor. Only a new suspect of `Guarded` with such a cost is
+## left out instead.
 pub error Open(key: Key) derive Eq, Show
 
 # The damping after the first step that failed, relative to the diagonal, and the factors by which

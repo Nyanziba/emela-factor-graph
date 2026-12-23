@@ -151,11 +151,15 @@ pub fn needs_review[S](map: Guarded[S]) -> Bool {
 
 ## Decides again which suspects are used. An answer is taken if it has a smaller `cost`. With it or
 ## without it, each suspect that is left out gets another chance, as many a good one was hopeless next
-## to a false one. An answer with which the graph would be `Open` does not count.
+## to a false one.
 ##
 ## This is for when `needs_review`. It is also worth its time once at the end, as a false suspect can
 ## be in use without a sign. It takes much longer than an update, as it solves the whole graph many
 ## times.
+##
+## There is no answer if the graph is `Open` on the way to it. Next to a prior that is weaker than the
+## other factors by many orders, this can happen although every update worked. Then a false suspect can
+## stay in use, and `needs_review` is false all the same. A strong prior avoids this.
 pub fn reviewed[S: State](map: Guarded[S]) -> Guarded[S] {
   (hopeless, others) = map.left_out.partition(|c| is_hopeless(c) && !c.supported)
   candidates = others.append(map.chosen)
