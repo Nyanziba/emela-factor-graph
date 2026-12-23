@@ -107,15 +107,15 @@ pub fn empty[S: State](state: S, limits: Limits) -> Incremental[S] {
     kinds: [],
     count: 0,
     tiles: 0,
-    variables: Array.empty(),
-    touching: Array.empty(),
+    variables: Table.empty(),
+    touching: Table.empty(),
     factor_count: 0,
-    factors: Array.empty(),
-    owners: Array.empty(),
-    changes: Array.empty(),
-    homes: Array.empty(),
-    fronts: Array.empty(),
-    parents: Array.empty(),
+    factors: Table.empty(),
+    owners: Table.empty(),
+    changes: Table.empty(),
+    homes: Table.empty(),
+    fronts: Table.empty(),
+    parents: Table.empty(),
     far: [],
   )
 }
@@ -205,7 +205,7 @@ fn with_variables[S: State](graph: Incremental[S], base: S) -> Incremental[S] {
   kinds.fold(Incremental(base:, ..graph), |g, k| {
     own = numbered(g.kinds, k.id) match {
       Some(n) -> n
-      None    -> Numbered(id: k.id, count: 0, numbers: Array.empty())
+      None    -> Numbered(id: k.id, count: 0, numbers: Table.empty())
     }
     added = k.count - own.count
     if added == 0 {
