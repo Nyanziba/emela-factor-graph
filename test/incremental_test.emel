@@ -284,6 +284,38 @@ fn settles_at_the_solution_of_the_whole_graph() {
 }
 
 @test
+fn tells_when_the_covariance_is_not_that_of_the_estimate_yet() {
+  # The second pose turns out to be elsewhere than its first value says.
+  turned = Se2.from_xy_angle(0.0, 1.0, 1.5)
+  start = Growth(
+    poses: [Se2.identity(), Se2.from_xy_angle(1.0, 0.0, 0.0)],
+    points: [],
+    factors: [
+      Planar.prior(poses_of, pose(0), Se2.identity(), Mat3.identity()),
+      between(0, 1, turned),
+    ],
+  )
+  again = |g| update(g, Growth(poses: [], points: [], factors: []))
+  covariance = |g| Incremental.covariance(g, [pose(1)])
+  moved = update(Incremental.empty(nothing(), DEFAULT_LIMITS), start)
+  known = Growth(poses: [Se2.identity(), turned], ..start)
+  exact = covariance(update(Incremental.empty(nothing(), DEFAULT_LIMITS), known))
+  assert Incremental.is_moving(moved)
+  assert farthest(covariance(moved), exact) > 0.05
+  still = again(again(again(moved)))
+  assert !Incremental.is_moving(still)
+  assert farthest(covariance(still), exact) < 1.0e-3
+}
+
+# The largest difference of two matrices of 3 by 3.
+fn farthest(a: Matrix[Float], b: Matrix[Float]) -> Float {
+  List.range(0, 9).fold(0.0, |acc, n| {
+    (i, j) = (n / 3, n % 3)
+    Float.max(acc, Float.abs(a.get(i, j).or(9.0) - b.get(i, j).or(-9.0)))
+  })
+}
+
+@test
 fn gives_the_estimate_of_some_variables() {
   graph = walk(20, 0.05).fold(Incremental.empty(nothing(), DEFAULT_LIMITS), update)
   all = Incremental.estimate(graph)

@@ -69,6 +69,13 @@ pub fn from_residual[S](
   })
 }
 
+## The factor with `weight` times its information matrix, and so `weight` times its cost.
+pub fn scaled[S](factor: Factor[S], weight: Float) -> Factor[S] {
+  Factor(keys: factor.keys, linearize: |state| {
+    Quadratic.scaled((factor.linearize)(state), weight)
+  })
+}
+
 fn cut[A](flat: List[A], sizes: List[Int]) -> List[List[A]] {
   sizes match {
     []          -> []

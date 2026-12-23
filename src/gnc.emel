@@ -26,11 +26,11 @@
 # information matrices are too small, false measurements look possible, and some are kept. On good
 # data, the sum of costs is about the numbers measured minus the numbers found.
 
+import Factor
 import Factor.{Factor}
 import Math
 import Optimizer
 import Optimizer.{Open, Options, OutOfIterations, Reason}
-import Quadratic
 import Variables.{State}
 
 ## A factor that may be false. It is when its cost is over `limit`; see `Robust.limit_99`.
@@ -93,7 +93,7 @@ fn sharpen[S: State](
     } else if w == 1.0 {
       Some(s.factor)
     } else {
-      Some(weighted(s.factor, w))
+      Some(Factor.scaled(s.factor, w))
     },
   )
   settled = weights.all(|w| w == 0.0 || w == 1.0)
@@ -125,12 +125,6 @@ fn costs_of[S](suspects: List[Suspect[S]], state: S) -> List[Float] {
   suspects.map(|s| {
     cost = (s.factor.linearize)(state).cost
     if Float.is_nan(cost) { 1.0 / 0.0 } else { cost }
-  })
-}
-
-fn weighted[S](factor: Factor[S], weight: Float) -> Factor[S] {
-  Factor(keys: factor.keys, linearize: |state| {
-    Quadratic.scaled((factor.linearize)(state), weight)
   })
 }
 

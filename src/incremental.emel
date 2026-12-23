@@ -102,6 +102,14 @@ pub fn update[S: State](
   Incremental(system:, far: Growing.moved_over(system, g.limits.relinearize), ..g)
 }
 
+## Whether a variable is now over `Limits.relinearize` away from where its factors were replaced by
+## quadratic functions, as it is after a measurement that moves much. The estimate is still on its
+## way to the solution then, and `covariance` and `increase` can be far off. Each update without
+## anything new is one more step of that way.
+pub fn is_moving[S](graph: Incremental[S]) -> Bool {
+  !graph.far.is_empty()
+}
+
 ## The graph with other limits, from its next update on. With limits of 0, a few updates without
 ## anything new lead from an estimate that was good enough on the way to the exact solution.
 pub fn with_limits[S](graph: Incremental[S], limits: Limits) -> Incremental[S] {
@@ -271,8 +279,8 @@ fn with_factors[S](g: Incremental[S], added: List[Factor[S]]) -> Incremental[S] 
 # Covariances, and what follows from them.
 
 ## The covariance of the changes of `keys` together, in the order given. The changes are those of
-## `Variable.moved` at the point where the factors were last replaced by quadratic functions, which
-## is within `Limits.relinearize` of the estimate.
+## `Variable.moved` at the point where the factors were last replaced by quadratic functions. This is
+## within `Limits.relinearize` of the estimate, unless the graph `is_moving`.
 pub fn covariance[S](graph: Incremental[S], keys: List[Key]) -> Matrix[Float] {
   blocks = Growing.inverse_blocks(graph.system, keys.map(|k| number(graph.kinds, k)))
   assembled(Array.from_list(blocks.map(Array.from_list)), keys)
@@ -300,46 +308,65 @@ fn assembled(blocks: Array[Array[Mat3[Float]]], keys: List[Key]) -> Matrix[Float
 ##
 ## The number is exact when all residuals are linear and the estimate is the solution. Otherwise it
 ## is as good as the quadratic functions of the factors near the estimate: a large one says only
-## that the factors do not fit. It is infinite if a cost of `factors` is too large for a `Float`, or
-## not a number.
+## that the factors do not fit, and no number says much while the graph `is_moving`. It is infinite
+## if a cost of `factors` is not a number, or so large that rounding could hide the answer.
 pub fn increase[S: State](graph: Incremental[S], factors: List[Factor[S]]) -> Float {
-  members = factors.map(|f| f.keys.map(|k| number(graph.kinds, k)))
-  variables = members.flat_map(|vs| vs).fold(
-    [],
-    |acc, v| if acc.any(|u| u == v) { acc } else { [v, ..acc] },
-  ).reverse()
-  keys = variables.map(|v| Table.at(graph.names, v))
-  state = graph.base.moved_at(changes_of(graph, variables))
-  quadratics = factors.map(|f| (f.linearize)(state))
+  increase_at(marginal(graph, factors.flat_map(|f| f.keys)), factors)
+}
+
+# A cost over this is that of a measurement which is 30 million standard deviations off.
+const MOST_COST = 1.0e15
+
+## What a graph knows of a few variables: where they are, and the covariance of their changes.
+pub opaque type Marginal[S](keys: List[Key], state: S, covariance: Matrix[Float])
+
+## The marginal of the variables `keys`. It is for the increases of several lists of factors: with
+## it, the covariance is computed once for all of them.
+pub fn marginal[S: State](graph: Incremental[S], keys: List[Key]) -> Marginal[S] {
+  variables = distinct(keys.map(|k| number(graph.kinds, k)))
+  names = variables.map(|v| Table.at(graph.names, v))
+  Marginal(
+    keys: names,
+    state: graph.base.moved_at(changes_of(graph, variables)),
+    covariance: covariance(graph, names),
+  )
+}
+
+## The `increase` of the graph that `m` is of. All variables of `factors` must be in `m`.
+pub fn increase_at[S: State](m: Marginal[S], factors: List[Factor[S]]) -> Float {
+  touched = factors.flat_map(|f| f.keys)
+  touched.find(|k| !m.keys.any(|own| own == k)) match {
+    Some(k) -> panic("Incremental.increase_at was given #{k}, which is not in the marginal")
+    None    -> ()
+  }
+  used = m.keys.map(|k| (k, touched.any(|t| t == k)))
+  keys = used.filter_map(|(k, u)| if u { Some(k) } else { None })
+  rows = used.flat_map(|(k, u)| List.range(0, k.dimension).map(|_| u)).enumerate().filter_map(
+    |(i, u)| if u { Some(i) } else { None },
+  )
+  at = Array.from_list(rows)
+  n = at.size()
+  c = Matrix.tabulate(n, n, |i, j| m.covariance.get(at.get(i).or(0), at.get(j).or(0)).or(0.0))
+  quadratics = factors.map(|f| (f.linearize)(m.state))
+  cost = quadratics.fold(0.0, |acc, q| acc + q.cost)
   # With the covariance `C`, and with `H` and `g` of the new factors, the least sum is at the change
   # `-C y`, where `(I + H C) y = g`. This needs no inverse of `C`.
-  (h, g) = summed(members.zip(quadratics), variables, keys)
-  n = g.size()
-  c = covariance(graph, keys)
-  cost = quadratics.fold(0.0, |acc, q| acc + q.cost)
+  (h, g) = summed(factors.map(|f| f.keys).zip(quadratics), keys)
   grown = Qr.factor(Matrix.identity(n).add(h.mul(c))).solve(g).map(|y| cost - g.dot(c.mul_vec(y)))
   grown match {
-    Some(x) where !Float.is_nan(x) -> x
-    _                              -> 1.0 / 0.0
+    Some(x) where cost <= MOST_COST && !Float.is_nan(x) -> x
+    _                                                   -> 1.0 / 0.0
   }
 }
 
 # The matrix and the vector of the sum of some quadratic functions, each with its variables. The
-# result is in the order of `variables`, whose names are `keys`.
-fn summed(
-  parts: List[(List[Int], Quadratic)],
-  variables: List[Int],
-  keys: List[Key],
-) -> (Matrix[Float], Vector[Float]) {
-  tiles = variables.zip(keys).flat_map(
-    |(v, k)| List.range(0, tiles_for(k.dimension)).map(|i| (v, i)),
-  )
+# result is in the order of `keys`.
+fn summed(parts: List[(List[Key], Quadratic)], keys: List[Key]) -> (Matrix[Float], Vector[Float]) {
+  tiles = keys.flat_map(|k| List.range(0, tiles_for(k.dimension)).map(|_| k)).enumerate()
   size = tiles.length()
-  placed = parts.map(|(vs, q)| {
-    own = vs.flat_map(
-      |v| tiles.enumerate().filter_map(|(at, (u, _))| if u == v { Some(at) } else { None }),
-    )
-    (own, q)
+  placed = parts.map(|(own, q)| {
+    rows = own.flat_map(|k| tiles.filter_map(|(at, t)| if t == k { Some(at) } else { None }))
+    (rows, q)
   })
   blocks = placed.fold(Array.repeat(ZERO, size * size), |t, (own, q)| {
     pairs = own.enumerate().flat_map(|(i, row)| own.take(i + 1).map(|column| (row, column)))
