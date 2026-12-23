@@ -88,7 +88,8 @@ pub fn empty[S: State](state: S, limits: Limits) -> Incremental[S] {
 ## old and new variables.
 ##
 ## An update without anything new is one more iteration. `Open` if the factors do not determine a
-## variable; every new variable needs a factor that comes with it.
+## variable, or if one of them has a number that is not finite. Every new variable needs a factor that
+## comes with it.
 pub fn update[S: State](
   graph: Incremental[S],
   grow: fn(S) -> S fails {} uses {},
@@ -131,7 +132,18 @@ pub fn estimate[S: State](graph: Incremental[S]) -> S {
 ## The state with the present values of `keys`. The others have values from an earlier time. This is
 ## for the pose that the next one starts from: it moves only these, where `estimate` moves all.
 pub fn estimate_of[S: State](graph: Incremental[S], keys: List[Key]) -> S {
-  graph.base.moved_at(changes_of(graph, keys.map(|k| number(graph.kinds, k))))
+  graph.base.moved_at(changes_of(graph, distinct(keys.map(|k| number(graph.kinds, k)))))
+}
+
+# Each of `numbers` once.
+fn distinct(numbers: List[Int]) -> List[Int] {
+  numbers.sort().fold(
+    [],
+    |acc, n| acc match {
+      [m, ..] where m == n -> acc
+      _                    -> [n, ..acc]
+    },
+  )
 }
 
 fn changes_of[S](g: Incremental[S], variables: List[Int]) -> List[(Key, List[Vec3[Float]])] {
@@ -288,7 +300,8 @@ fn assembled(blocks: Array[Array[Mat3[Float]]], keys: List[Key]) -> Matrix[Float
 ##
 ## The number is exact when all residuals are linear and the estimate is the solution. Otherwise it
 ## is as good as the quadratic functions of the factors near the estimate: a large one says only
-## that the factors do not fit.
+## that the factors do not fit. It is infinite if a cost of `factors` is too large for a `Float`, or
+## not a number.
 pub fn increase[S: State](graph: Incremental[S], factors: List[Factor[S]]) -> Float {
   members = factors.map(|f| f.keys.map(|k| number(graph.kinds, k)))
   variables = members.flat_map(|vs| vs).fold(
@@ -304,9 +317,10 @@ pub fn increase[S: State](graph: Incremental[S], factors: List[Factor[S]]) -> Fl
   n = g.size()
   c = covariance(graph, keys)
   cost = quadratics.fold(0.0, |acc, q| acc + q.cost)
-  Qr.factor(Matrix.identity(n).add(h.mul(c))).solve(g) match {
-    Some(y) -> cost - g.dot(c.mul_vec(y))
-    None    -> panic("Incremental.increase was given a factor whose numbers are not finite")
+  grown = Qr.factor(Matrix.identity(n).add(h.mul(c))).solve(g).map(|y| cost - g.dot(c.mul_vec(y)))
+  grown match {
+    Some(x) where !Float.is_nan(x) -> x
+    _                              -> 1.0 / 0.0
   }
 }
 

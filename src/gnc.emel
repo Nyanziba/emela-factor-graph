@@ -42,8 +42,10 @@ pub type Suspect[S](factor: Factor[S], limit: Float)
 pub type Consensus[S](state: S, cost: Float, weights: List[Float], rounds: Int, reason: Reason)
   derive Eq, Show
 
-# The factor by which `sharpness` grows, as in the paper.
+# The factor by which `sharpness` grows, as in the paper, and the least one to begin with. A suspect
+# with a cost so large that it would need less does not hold up the others.
 const GROWTH = 1.4
+const LEAST_SHARPNESS = 1.0e-10
 const MOST_ROUNDS = 100
 
 # The states on the way only have to be good enough to tell which suspects are false.
@@ -71,7 +73,8 @@ pub fn optimize[S: State](
     }
   })
   # Without a suspect that costs too much, any value gives weights near 1.
-  sharpen(trusted, suspects, options, start, costs, sharpness.or(1.0), 1)
+  first = Float.max(LEAST_SHARPNESS, sharpness.or(1.0))
+  sharpen(trusted, suspects, options, start, costs, first, 1)
 }
 
 fn sharpen[S: State](
@@ -117,8 +120,12 @@ fn sharpen[S: State](
   }
 }
 
+# A cost that is not a number is infinite here, so that its suspect gets no weight.
 fn costs_of[S](suspects: List[Suspect[S]], state: S) -> List[Float] {
-  suspects.map(|s| (s.factor.linearize)(state).cost)
+  suspects.map(|s| {
+    cost = (s.factor.linearize)(state).cost
+    if Float.is_nan(cost) { 1.0 / 0.0 } else { cost }
+  })
 }
 
 fn weighted[S](factor: Factor[S], weight: Float) -> Factor[S] {

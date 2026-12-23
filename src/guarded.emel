@@ -105,16 +105,18 @@ pub fn graph[S](map: Guarded[S]) -> Incremental[S] {
 
 ## For each suspect, in the order in which they came, whether it is used now.
 pub fn used[S](map: Guarded[S]) -> List[Bool] {
-  marks(0, map.count, map.chosen.map(|c| c.number).sort())
+  marks(map.count - 1, map.chosen.map(|c| c.number).sort().reverse(), [])
 }
 
-fn marks(number: Int, count: Int, numbers: List[Int]) -> List[Bool] {
-  if number == count {
-    []
+# Whether each number up to `number` is one of `numbers`, which are in decreasing order. `later` is
+# the answer for the numbers after it.
+fn marks(number: Int, numbers: List[Int], later: List[Bool]) -> List[Bool] {
+  if number < 0 {
+    later
   } else {
     numbers match {
-      [n, ..rest] where n == number -> [True, ..marks(number + 1, count, rest)]
-      _                             -> [False, ..marks(number + 1, count, numbers)]
+      [n, ..rest] where n == number -> marks(number - 1, rest, [True, ..later])
+      _                             -> marks(number - 1, numbers, [False, ..later])
     }
   }
 }

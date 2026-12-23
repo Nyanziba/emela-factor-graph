@@ -175,3 +175,18 @@ fn a_variable_known_only_from_false_measurements_is_open() {
   }
   assert key == Some(vs.key(1))
 }
+
+@test
+fn a_suspect_without_a_finite_cost_is_left_out() {
+  vs = square()
+  good = [measured(vs, 0, 19, Se2.identity()), measured(vs, 1, 18, Se2.identity())]
+  trusted = odometry(vs)
+  clean = consensus(vs, trusted, good.map(|f| suspect(f)))
+  [0.0 / 0.0, 1.0e160, 1.0e300].each(|x| {
+    broken = measured(vs, 2, 17, Se2.from_xy_angle(x, 0.0, 0.0))
+    result = consensus(vs, trusted, [broken, ..good].map(|f| suspect(f)))
+    assert result.reason == Converged
+    assert result.weights == [0.0, 1.0, 1.0]
+    assert close(result.cost, clean.cost)
+  })
+}

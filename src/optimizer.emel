@@ -72,7 +72,11 @@ pub fn optimize[S: State](start: S, factors: List[Factor[S]], options: Options) 
   structure = Structure.analyze(sizes, factors.map(|f| numbered(kinds, f.keys)))
   (system, cost) = linearized(structure, factors, start)
   first = Solution(state: start, cost:, iterations: 0, reason: OutOfIterations)
-  iterate(structure, factors, options, first, system, 0.0)
+  if Float.is_nan(cost) {
+    Solution(reason: Stuck, ..first)
+  } else {
+    iterate(structure, factors, options, first, system, 0.0)
+  }
 }
 
 fn numbered(kinds: List[Kind], keys: List[Key]) -> List[Int] {

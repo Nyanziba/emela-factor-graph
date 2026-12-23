@@ -300,3 +300,19 @@ fn gives_up_when_the_derivatives_are_wrong() {
   assert result.reason == Stuck
   assert result.state == start
 }
+
+@test
+fn a_cost_that_is_not_a_number_is_no_open_variable() {
+  vs = line()
+  prior = Planar.prior(|s| s, vs.key(0), Se2.identity(), Mat3.identity())
+  broken = Planar.between(
+    |s| s,
+    vs.key(0),
+    vs.key(2),
+    Se2.from_xy_angle(0.0 / 0.0, 0.0, 0.0),
+    Mat3.identity(),
+  )
+  result = solved(vs, [prior, broken, ..measurements(vs)])
+  assert result.reason == Stuck
+  assert result.state == vs
+}

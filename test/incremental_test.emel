@@ -291,6 +291,10 @@ fn gives_the_estimate_of_some_variables() {
   assert some.first.at(pose(19)) == all.first.at(pose(19))
   assert some.first.at(pose(4)) == all.first.at(pose(4))
   assert some.second.at(point(2)) == all.second.at(point(2))
+  # A variable moves once, however often it is named.
+  assert all.first.at(pose(19)) != Incremental.estimate_of(graph, []).first.at(pose(19))
+  assert Incremental.estimate_of(graph, [pose(19), pose(4), pose(19)])
+    == Incremental.estimate_of(graph, [pose(4), pose(19)])
 }
 
 @test

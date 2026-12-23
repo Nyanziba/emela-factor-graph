@@ -202,6 +202,10 @@ fn reviewed(map: Guarded[Variables[Se2[Float]]]) -> Guarded[Variables[Se2[Float]
   Guarded.reviewed(map, estimate(map)) escape { Open(key:) -> panic("#{key} is open") }
 }
 
+fn retried(map: Guarded[Variables[Se2[Float]]]) -> Guarded[Variables[Se2[Float]]] {
+  Guarded.retried(map) escape { Open(key:) -> panic("#{key} is open") }
+}
+
 fn difference(a: Variables[Se2[Float]], b: Variables[Se2[Float]]) -> Float {
   assert a.size() == b.size()
   a.to_list().zip(b.to_list()).fold(0.0, |acc, (p, q)| Float.max(acc, p.local(q).norm()))
@@ -301,9 +305,6 @@ fn each_suspect_has_its_own_limit() {
 
 @test
 fn a_suspect_that_no_review_looks_at_can_come_in_at_the_end() {
-  retried = |m: Guarded[Variables[Se2[Float]]]| {
-    Guarded.retried(m) escape { Open(key:) -> panic("#{key} is open") }
-  }
   # Next to the false one, the first good one costs more than 100 of its limits.
   strict = Suspect(factor: good(2).factor, limit: 0.2)
   map = walked(nothing(), 0, 28, |k| {
@@ -337,4 +338,38 @@ fn a_failed_update_leaves_the_map_as_it_was() {
   }
   assert key == Some(pose(22))
   assert Guarded.used(updated(map, 22, [good(2)])) == [True, True, True]
+}
+
+# As a sensor may give it when something went wrong.
+fn nan() -> Float {
+  0.0 / 0.0
+}
+
+@test
+fn a_suspect_without_a_finite_cost_is_left_out() {
+  map = walked(nothing(), 0, 22, |k| if k < 20 { [] } else { [good(k - 20)] })
+  broken = [nan(), 1.0e160, 1.0e300].map(|x| loop_at(1, Se2.from_xy_angle(x, 0.0, 0.0)))
+  assert broken.map(|b| Incremental.increase(Guarded.graph(map), [b.factor]))
+    == [1.0 / 0.0, 1.0 / 0.0, 1.0 / 0.0]
+  with_broken = updated(map, 22, broken.append([good(2)]))
+  clean = updated(map, 22, [good(2)])
+  expected = [True, True, False, False, False, True]
+  assert Guarded.used(with_broken) == expected
+  assert estimate(with_broken) == estimate(clean)
+  assert !Guarded.needs_review(with_broken)
+  assert Guarded.used(reviewed(with_broken)) == expected
+  assert Guarded.used(retried(with_broken)) == expected
+}
+
+@test
+fn there_can_be_many_suspects() {
+  # Enough of them that a function that calls itself for each one runs out of stack.
+  count = 12000
+  far = Suspect(
+    factor: Planar.prior(|s| s, pose(0), Se2.from_xy_angle(100.0, 0.0, 0.0), Mat3.identity()),
+    limit: 1.0,
+  )
+  map = updated(nothing(), 0, List.range(0, count).map(|_| far))
+  assert Guarded.used(map).length() == count
+  assert !Guarded.used(map).any(|u| u)
 }
