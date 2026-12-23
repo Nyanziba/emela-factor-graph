@@ -15,7 +15,7 @@ import Lie.Se2.{Se2}
 import Linalg.Vec2.{Vec2}
 import Linalg.Vec3.{Vec3}
 import Math.Numeric.{Real}
-import Quadratic
+import Sparse.Element.{tiles_for}
 import Std.Array
 import Std.Array.{Array}
 
@@ -128,7 +128,7 @@ impl Variables[V: Variable]: State {
     [Kind(id: self.kind, count: self.items.size(), dimension:)]
   }
   fn moved_by(self, delta) {
-    count = self.items.get(0).map(|v| Quadratic.tiles_for(v.dimension())).or(0)
+    count = self.items.get(0).map(|v| tiles_for(v.dimension())).or(0)
     (items, rest) = self.items.fold(([], delta), |(acc, left), v| {
       (own, left1) = split(left, count)
       ([v.moved(own), ..acc], left1)

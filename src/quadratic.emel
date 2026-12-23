@@ -1,13 +1,15 @@
 # The cost of a factor as a quadratic function of the changes of its variables.
 #
-# This is all that the solver knows of a factor. It is made of blocks of 3 by 3, called tiles, and a
-# variable whose dimension is not a multiple of three is filled up to one.
+# This is all that the search for the best state knows of a factor. It is made of blocks of 3 by 3,
+# called tiles, as `Sparse.Element` is, and a variable whose dimension is not a multiple of three is
+# filled up to one.
 
 import Linalg.Mat3.{Mat3}
 import Linalg.Matrix
 import Linalg.Matrix.{Matrix}
 import Linalg.Vec3.{Vec3}
 import Linalg.Vector.{Vector}
+import Sparse.Element.{Element, tiles_for}
 
 ## `cost + 2 * transpose(g) * d + transpose(d) * H * d` for a change `d` of the variables.
 ##
@@ -18,9 +20,9 @@ import Linalg.Vector.{Vector}
 pub type Quadratic(tiles: List[Mat3[Float]], vectors: List[Vec3[Float]], cost: Float)
   derive Eq, Show
 
-## The number of tiles that hold `dimension` numbers.
-pub fn tiles_for(dimension: Int) -> Int {
-  (dimension + 2) / 3
+## What the function adds to the linear system whose solution is its least point.
+pub fn element(q: Quadratic) -> Element {
+  Element(tiles: q.tiles, vectors: q.vectors)
 }
 
 ## The cost of the residual `r + sum(J * d)`, where `d` is the change of the variable of `J`.

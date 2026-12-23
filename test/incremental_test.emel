@@ -1,5 +1,3 @@
-import Elimination
-import Elimination.{Solved, Undetermined}
 import Factor
 import Factor.{Factor}
 import Incremental
@@ -17,9 +15,10 @@ import Math
 import Optimizer
 import Optimizer.{DEFAULT_OPTIONS, Open, Options}
 import Planar
-import Quadratic
+import Sparse.Elimination
+import Sparse.Elimination.{Solved, Undetermined}
+import Sparse.Structure
 import Quadratic.{Quadratic}
-import Structure
 import Variables
 import Variables.{Both, Key, State, Variables}
 
@@ -195,7 +194,10 @@ fn iterated(
     sizes,
     factors.map(|f| f.keys.map(|k| if k.kind == 0 { k.index } else { poses + k.index })),
   )
-  Elimination.solve(Elimination.fill(structure, factors.map(|f| (f.linearize)(state))), 0.0) match {
+  Elimination.solve(
+    Elimination.fill(structure, factors.map(|f| (f.linearize)(state).element())),
+    0.0,
+  ) match {
     Solved(x) -> {
       (moved, _) = state.moved_by(x)
       moved

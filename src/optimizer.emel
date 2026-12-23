@@ -13,12 +13,12 @@
 # shorter by a damping of the diagonal (the Levenberg-Marquardt method) until the sum gets smaller.
 # The damping goes away again as steps succeed.
 
-import Elimination
-import Elimination.{Solved, System, Undetermined}
 import Factor.{Factor}
-import Quadratic
-import Structure
-import Structure.{Structure}
+import Sparse.Element.{tiles_for}
+import Sparse.Elimination
+import Sparse.Elimination.{Solved, System, Undetermined}
+import Sparse.Structure
+import Sparse.Structure.{Structure}
 import Variables.{Key, Kind, State}
 
 ## When to stop. An iteration has to make the sum of costs smaller by the part `tolerance` of it, and
@@ -66,7 +66,7 @@ pub fn optimize[S: State](start: S, factors: List[Factor[S]], options: Options) 
   fails Open {
   kinds = start.kinds()
   sizes = kinds.flat_map(|k| {
-    size = Quadratic.tiles_for(k.dimension)
+    size = tiles_for(k.dimension)
     List.range(0, k.count).map(|_| size)
   })
   structure = Structure.analyze(sizes, factors.map(|f| numbered(kinds, f.keys)))
@@ -103,7 +103,7 @@ fn number(kinds: List[Kind], key: Key, first: Int) -> Int {
 
 fn linearized[S](structure: Structure, factors: List[Factor[S]], state: S) -> (System, Float) {
   parts = factors.map(|f| (f.linearize)(state))
-  (Elimination.fill(structure, parts), parts.fold(0.0, |acc, q| acc + q.cost))
+  (Elimination.fill(structure, parts.map(|q| q.element())), parts.fold(0.0, |acc, q| acc + q.cost))
 }
 
 fn iterate[S: State](
@@ -176,7 +176,7 @@ fn retry[S: State](
 fn key_of(kinds: List[Kind], tile: Int) -> Key {
   kinds match {
     [k, ..rest] -> {
-      size = Quadratic.tiles_for(k.dimension)
+      size = tiles_for(k.dimension)
       if tile < k.count * size {
         Key(kind: k.id, index: tile / size, dimension: k.dimension)
       } else {
