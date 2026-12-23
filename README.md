@@ -1,6 +1,8 @@
-# factor-graph
+# emela-factor-graph
 
-位置や姿勢を、たくさんの測定からまとめて求める Pome です。今は平面（2D）の姿勢の因子があります。
+位置や姿勢を、たくさんの測定からまとめて求める [Emela](https://github.com/emela-lang/emela) のライブラリです。C++ の GTSAM や g2o にあたります。今は平面（2D）の姿勢の因子があります。
+
+まだ作り始めたところです。作るものと順番は [SPEC.md](SPEC.md) にあります。行列、疎な連立方程式、回転と姿勢、自動微分は [emath](https://github.com/Nyanziba/emath) のものを使います。
 
 ```emela
 import FactorGraph.Optimizer
@@ -135,7 +137,7 @@ map1 = if Guarded.needs_review(map) {
 - 走り終わったら、信じる因子だけで解いた状態からも `reviewed` を呼び、最後に `retried` を呼ぶと、取りこぼしが減ります
 - 線は `limit_9999` を勧めます。`limit_99` は、本物も 100 本に 1 本は弾きます。誤差の見積もりが小さすぎたときに、捨てる本物の数も `limit_9999` より多くなりました
 - 推定をさらに細かくしたいときは、`Guarded.graph(map)` に、上の `with_limits` と空の更新を使ってください
-- 同じ向きにずれた間違いが続くと、残ることがあります。結果は [SPEC](../SPEC.md) の「M5b の結果」にあります
+- 同じ向きにずれた間違いが続くと、残ることがあります。結果は [SPEC](SPEC.md) の「M5b の結果」にあります
 - 疑う因子だけでは、変数は決まりません。新しい姿勢には、信じる因子を必ず 1 つ付けてください
 
 ## 手で解く
@@ -209,3 +211,16 @@ d0 = (0.3 - 0.1 - 0.2) / 3 = 0
 角度があると、式は今の値の近くでだけ正しくなります。そのため、動かしたあとに 1 からやり直し、合計が減らなくなるまで繰り返します。
 
 消す順番で、手間が変わります。変数を消すと、その相手どうしが新しくつながるからです。相手の少ない変数から消すと、増えるつながりが少なく済みます。
+
+## 試す
+
+まだ版を出していないので、使うリポジトリを隣に clone します。
+
+```sh
+git clone -b feat/math https://github.com/Nyanziba/x emela-x
+git clone -b feat/sparse https://github.com/Nyanziba/emath
+git clone https://github.com/Nyanziba/emela-factor-graph
+cd emela-factor-graph
+emela pome install
+emela test
+```
