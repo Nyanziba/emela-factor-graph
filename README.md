@@ -218,7 +218,7 @@ d0 = (0.3 - 0.1 - 0.2) / 3 = 0
 
 ```sh
 git clone -b feat/math https://github.com/Nyanziba/x emela-x
-git clone -b feat/sparse https://github.com/Nyanziba/emath
+git clone https://github.com/Nyanziba/emath
 git clone https://github.com/Nyanziba/emela-factor-graph
 cd emela-factor-graph
 emela pome install
