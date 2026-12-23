@@ -19,6 +19,7 @@
 # of the unknown in the system. So have the factors, whose number is that of the element.
 
 import Factor.{Factor}
+import Linalg.Cholesky
 import Linalg.Mat3.{Mat3}
 import Linalg.Matrix
 import Linalg.Matrix.{Matrix}
@@ -29,7 +30,7 @@ import Linalg.Vector.{Vector}
 import Optimizer.{Open}
 import Quadratic
 import Quadratic.{Quadratic}
-import Sparse.Element.{tiles_for}
+import Sparse.Element.{Element, tiles_for}
 import Sparse.Growing
 import Sparse.Growing.{Growing, Loose}
 import Sparse.Table
@@ -43,7 +44,8 @@ import Variables.{Key, State}
 ##
 ## Over `relinearize`, the factors of a variable are replaced by new quadratic functions. Up to
 ## `update`, a difference is not carried on to the variables that depend on it. If both are 0, an
-## update is one iteration of the Gauss-Newton method on the whole graph, up to rounding.
+## update is one iteration of the Gauss-Newton method on the whole graph, up to rounding. Then a
+## change under 1e-9 still counts as none.
 pub type Limits(relinearize: Float, update: Float)
   derive Eq, Show
 
@@ -65,6 +67,10 @@ pub opaque type Incremental[S](
 )
 
 type Numbered(id: Int, count: Int, numbers: Array[Array[Int]])
+
+# A change under this counts as rounding, also with limits of 0. Otherwise the graph would never stand
+# still. On a map of 3500 poses the estimate changes by 1e-12 from one update to the next in the end.
+const ROUNDING = 1.0e-9
 
 # No variable has this number.
 const NONE = -1
@@ -99,7 +105,11 @@ pub fn update[S: State](
   system = Growing.solve(g.system, g.limits.update) escape {
     Loose(unknown:) -> fail Open(key: Table.at(g.names, unknown))
   }
-  Incremental(system:, far: Growing.moved_over(system, g.limits.relinearize), ..g)
+  Incremental(system:, far: Growing.moved_over(system, reach(g.limits)), ..g)
+}
+
+fn reach(limits: Limits) -> Float {
+  Float.max(limits.relinearize, ROUNDING)
 }
 
 ## Whether a variable is now over `Limits.relinearize` away from where its factors were replaced by
@@ -110,11 +120,22 @@ pub fn is_moving[S](graph: Incremental[S]) -> Bool {
   !graph.far.is_empty()
 }
 
-## The graph with other limits, from its next update on. With limits of 0, a few updates without
-## anything new lead from an estimate that was good enough on the way to the exact solution.
+## The graph after updates without anything new, until it no longer `is_moving`. There are at most
+## `rounds` of them, as an update has no damping: a graph that is far from its solution may jump to
+## and fro for ever.
+pub fn settled[S: State](graph: Incremental[S], rounds: Int) -> Incremental[S] fails Open {
+  if rounds <= 0 || !is_moving(graph) {
+    graph
+  } else {
+    settled(update(graph, |s| s, []), rounds - 1)
+  }
+}
+
+## The graph with other limits, from its next update on. With limits of 0, `settled` leads from an
+## estimate that was good enough on the way to the exact solution.
 pub fn with_limits[S](graph: Incremental[S], limits: Limits) -> Incremental[S] {
   far = List.range(0, Growing.size(graph.system)).filter(
-    |v| Growing.value(graph.system, v).any(|d| largest(d) > limits.relinearize),
+    |v| Growing.value(graph.system, v).any(|d| largest(d) > reach(limits)),
   )
   Incremental(limits:, far:, ..graph)
 }
@@ -239,34 +260,33 @@ fn number(kinds: List[Numbered], key: Key) -> Int {
   }
 }
 
-fn has_repeated(numbers: List[Int]) -> Bool {
-  numbers match {
+fn has_repeated(keys: List[Key]) -> Bool {
+  keys match {
     []          -> False
-    [n, ..rest] -> rest.any(|m| m == n) || has_repeated(rest)
+    [k, ..rest] -> rest.any(|o| o == k) || has_repeated(rest)
   }
 }
 
 # Moves the variables of `base` whose change is large, and replaces the factors that touch them.
-fn relinearized[S: State](g: Incremental[S]) -> Incremental[S] {
+fn relinearized[S: State](g: Incremental[S]) -> Incremental[S] fails Open {
   if g.far.is_empty() {
     g
   } else {
     base = g.base.moved_at(changes_of(g, g.far))
     replaced = Growing.elements_at(g.system, g.far).map(
-      |i| (i, (factor(g.factors, i).linearize)(base).element()),
+      |i| (i, element_at(factor(g.factors, i), base)),
     )
     system = Growing.with_replaced(Growing.cleared(g.system, g.far), replaced)
     Incremental(base:, system:, far: [], ..g)
   }
 }
 
-fn with_factors[S](g: Incremental[S], added: List[Factor[S]]) -> Incremental[S] {
+fn with_factors[S](g: Incremental[S], added: List[Factor[S]]) -> Incremental[S] fails Open {
   elements = added.map(|f| {
-    members = f.keys.map(|k| number(g.kinds, k))
-    if has_repeated(members) {
+    if has_repeated(f.keys) {
       panic("Incremental.update was given a factor with the same variable twice: #{f.keys}")
     }
-    (members, (f.linearize)(g.base).element())
+    (f.keys.map(|k| number(g.kinds, k)), element_at(f, g.base))
   })
   count = g.factor_count + added.length()
   factors = added.enumerate().fold(
@@ -274,6 +294,20 @@ fn with_factors[S](g: Incremental[S], added: List[Factor[S]]) -> Incremental[S] 
     |t, (i, f)| Table.set(t, g.factor_count + i, Some(f)),
   )
   Incremental(system: Growing.with_elements(g.system, elements), factors:, factor_count: count, ..g)
+}
+
+# The quadratic function of a factor at `state`. A cost that is not finite would make every value
+# that hangs together with its variables not a number, without a sign.
+fn element_at[S](f: Factor[S], state: S) -> Element fails Open {
+  q = (f.linearize)(state)
+  if q.cost - q.cost == 0.0 {
+    q.element()
+  } else {
+    f.keys match {
+      [key, ..] -> fail Open(key:)
+      []        -> panic("Incremental.update was given a factor without variables")
+    }
+  }
 }
 
 # Covariances, and what follows from them.
@@ -307,7 +341,7 @@ fn assembled(blocks: Array[Array[Mat3[Float]]], keys: List[Key]) -> Matrix[Float
 ## that is false adds much more than its limit; see `Robust.limit_9999`.
 ##
 ## The number is exact when all residuals are linear and the estimate is the solution. Otherwise it
-## is as good as the quadratic functions of the factors near the estimate: a large one says only
+## is as good as the quadratic functions that the graph has for its factors: a large one says only
 ## that the factors do not fit, and no number says much while the graph `is_moving`. It is infinite
 ## if a cost of `factors` is not a number, or so large that rounding could hide the answer.
 pub fn increase[S: State](graph: Incremental[S], factors: List[Factor[S]]) -> Float {
@@ -317,23 +351,38 @@ pub fn increase[S: State](graph: Incremental[S], factors: List[Factor[S]]) -> Fl
 # A cost over this is that of a measurement which is 30 million standard deviations off.
 const MOST_COST = 1.0e15
 
-## What a graph knows of a few variables: where they are, and the covariance of their changes.
-pub opaque type Marginal[S](keys: List[Key], state: S, covariance: Matrix[Float])
+## What a graph knows of a few variables: the point where its factors were replaced by quadratic
+## functions, the changes from there to the estimate, and their covariance.
+pub opaque type Marginal[S](
+  keys: List[Key],
+  base: S,
+  changes: Array[Float],
+  covariance: Matrix[Float],
+)
 
 ## The marginal of the variables `keys`. It is for the increases of several lists of factors: with
 ## it, the covariance is computed once for all of them.
 pub fn marginal[S: State](graph: Incremental[S], keys: List[Key]) -> Marginal[S] {
-  variables = distinct(keys.map(|k| number(graph.kinds, k)))
-  names = variables.map(|v| Table.at(graph.names, v))
+  changes = changes_of(graph, distinct(keys.map(|k| number(graph.kinds, k))))
+  names = changes.map(|(k, _)| k)
   Marginal(
     keys: names,
-    state: graph.base.moved_at(changes_of(graph, variables)),
+    base: graph.base,
+    changes: Array.from_list(
+      changes.flat_map(|(k, d)| d.flat_map(|v| [v.x, v.y, v.z]).take(k.dimension)),
+    ),
     covariance: covariance(graph, names),
   )
 }
 
 ## The `increase` of the graph that `m` is of. All variables of `factors` must be in `m`.
 pub fn increase_at[S: State](m: Marginal[S], factors: List[Factor[S]]) -> Float {
+  factors.find(|f| has_repeated(f.keys)) match {
+    Some(f) -> panic(
+      "Incremental.increase was given a factor with the same variable twice: #{f.keys}",
+    )
+    None -> ()
+  }
   touched = factors.flat_map(|f| f.keys)
   touched.find(|k| !m.keys.any(|own| own == k)) match {
     Some(k) -> panic("Incremental.increase_at was given #{k}, which is not in the marginal")
@@ -347,12 +396,27 @@ pub fn increase_at[S: State](m: Marginal[S], factors: List[Factor[S]]) -> Float 
   at = Array.from_list(rows)
   n = at.size()
   c = Matrix.tabulate(n, n, |i, j| m.covariance.get(at.get(i).or(0), at.get(j).or(0)).or(0.0))
-  quadratics = factors.map(|f| (f.linearize)(m.state))
-  cost = quadratics.fold(0.0, |acc, q| acc + q.cost)
-  # With the covariance `C`, and with `H` and `g` of the new factors, the least sum is at the change
-  # `-C y`, where `(I + H C) y = g`. This needs no inverse of `C`.
-  (h, g) = summed(factors.map(|f| f.keys).zip(quadratics), keys)
-  grown = Qr.factor(Matrix.identity(n).add(h.mul(c))).solve(g).map(|y| cost - g.dot(c.mul_vec(y)))
+  # The quadratic functions are those at the point of the graph, and not at the estimate. Where a map
+  # as a whole hangs only on a weak prior, `C` is large in that direction. Factors that are linear at
+  # another point take a little of this for freedom between their variables, and all of them fit.
+  quadratics = factors.map(|f| (f.linearize)(m.base))
+  (h, slope) = summed(factors.map(|f| f.keys).zip(quadratics), keys)
+  # The cost and the gradient at the estimate.
+  d = Vector.from_list(rows.map(|i| m.changes.get(i).or(0.0)))
+  hd = h.mul_vec(d)
+  g = slope.add(hd)
+  cost = quadratics.fold(0.0, |acc, q| acc + q.cost) + slope.dot(d) + g.dot(d)
+  # With the covariance `C = L L^T`, a change `L z` costs the graph `z^T z`. With `H` and `g` of the new
+  # factors, and with `v = L^T g`, the least sum is `cost - v^T (I + L^T H L)^-1 v`. This keeps small
+  # numbers exact next to a large uncertainty of the whole map. There, rounding can hide the `I`, and
+  # `Cholesky` would find that the matrix in the middle is not positive definite.
+  grown = Cholesky.factor(c).and_then(|root| {
+    l = Cholesky.lower(root)
+    turned = l.transpose()
+    v = turned.mul_vec(g)
+    whole = Matrix.identity(n).add(turned.mul(h).mul(l))
+    Qr.factor(whole).solve(v).map(|y| cost - v.dot(y))
+  })
   grown match {
     Some(x) where cost <= MOST_COST && !Float.is_nan(x) -> x
     _                                                   -> 1.0 / 0.0

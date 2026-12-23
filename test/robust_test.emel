@@ -179,7 +179,10 @@ fn a_variable_known_only_from_false_measurements_is_open() {
 @test
 fn a_suspect_without_a_finite_cost_is_left_out() {
   vs = square()
-  good = [measured(vs, 0, 19, Se2.identity()), measured(vs, 1, 18, Se2.identity())]
+  # The good ones miss the start a little, as measurements do. So their weights depend on how the
+  # search begins.
+  off = Se2.from_xy_angle(0.01, 0.0, 0.0)
+  good = [measured(vs, 0, 19, off), measured(vs, 1, 18, off)]
   trusted = odometry(vs)
   clean = consensus(vs, trusted, good.map(|f| suspect(f)))
   [0.0 / 0.0, 1.0e160, 1.0e300].each(|x| {

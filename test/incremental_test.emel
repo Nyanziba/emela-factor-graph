@@ -256,7 +256,8 @@ fn is_one_iteration_when_the_limits_are_0() {
         (graph1, state1, factors1, Float.max(worst, d))
       },
     )
-    assert worst < 1.0e-12
+    # A change under 1e-9 does not count.
+    assert worst < 1.0e-10
   })
 }
 
@@ -274,10 +275,9 @@ fn settles_at_the_solution_of_the_whole_graph() {
     # The limits leave out this much.
     assert difference(Incremental.estimate(graph), whole.state) < 0.02
     assert Incremental.cost(graph) < 1.01 * whole.cost
-    settled = List.range(0, 6).fold(
-      Incremental.with_limits(graph, Limits(relinearize: 0.0, update: 0.0)),
-      |g, _| update(g, Growth(poses: [], points: [], factors: [])),
-    )
+    exact = Incremental.with_limits(graph, Limits(relinearize: 0.0, update: 0.0))
+    settled = Incremental.settled(exact, 10) escape { Open(key:) -> panic("#{key} is open") }
+    assert !Incremental.is_moving(settled)
     assert difference(Incremental.estimate(settled), whole.state) < 1.0e-6
     assert Float.abs(Incremental.cost(settled) - whole.cost) < 1.0e-9
   })
@@ -295,14 +295,13 @@ fn tells_when_the_covariance_is_not_that_of_the_estimate_yet() {
       between(0, 1, turned),
     ],
   )
-  again = |g| update(g, Growth(poses: [], points: [], factors: []))
   covariance = |g| Incremental.covariance(g, [pose(1)])
   moved = update(Incremental.empty(nothing(), DEFAULT_LIMITS), start)
   known = Growth(poses: [Se2.identity(), turned], ..start)
   exact = covariance(update(Incremental.empty(nothing(), DEFAULT_LIMITS), known))
   assert Incremental.is_moving(moved)
   assert farthest(covariance(moved), exact) > 0.05
-  still = again(again(again(moved)))
+  still = Incremental.settled(moved, 3) escape { Open(key:) -> panic("#{key} is open") }
   assert !Incremental.is_moving(still)
   assert farthest(covariance(still), exact) < 1.0e-3
 }
@@ -349,6 +348,49 @@ fn a_failed_update_leaves_the_graph_as_it_was() {
   good = Growth(factors: [between(20, 21, measured(20, 21, 0.05)), ..loose.factors], ..loose)
   again = steps.append([good]).fold(Incremental.empty(nothing(), DEFAULT_LIMITS), update)
   assert Incremental.estimate(update(graph, good)) == Incremental.estimate(again)
+}
+
+# The variable that `Open` names when `factors` come in.
+fn opened_by(
+  graph: Incremental[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]],
+  factors: List[Factor[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]]],
+) -> Option[Key] {
+  found = |k: Key| Some(k)
+  {
+    Incremental.update(graph, |s| s, factors)
+    None
+  } escape {
+    Open(key:) -> found(key)
+  }
+}
+
+@test
+fn a_cost_that_is_not_finite_stops_the_update() {
+  # The derivatives of a sighting do not depend on what was measured, so they look as always.
+  graph = walk(20, 0.05).fold(Incremental.empty(nothing(), DEFAULT_LIMITS), update)
+  [0.0 / 0.0, 1.0 / 0.0, 1.0e200].each(|x| {
+    assert opened_by(graph, [sighting(19, 0, Vec2(x:, y: 0.0))]) == Some(pose(19))
+  })
+  # This one is fine at first, but not at the place that the other factor moves the point to.
+  root = Factor.from_jacobians(
+    [point(0)],
+    Matrix.identity(2),
+    |s: Both[Variables[Se2[Float]], Variables[Vec2[Float]]]| {
+      p = s.second.at(point(0))
+      (Vector.from_list([Math.sqrt(p.x), p.y]), [Matrix.identity(2)])
+    },
+  )
+  pull = Factor.from_jacobians(
+    [point(0)],
+    Matrix.identity(2).scale(100.0),
+    |s: Both[Variables[Se2[Float]], Variables[Vec2[Float]]]| {
+      p = s.second.at(point(0))
+      (Vector.from_list([p.x + 1.0, p.y]), [Matrix.identity(2)])
+    },
+  )
+  start = Growth(poses: [], points: [Vec2(x: 1.0, y: 0.0)], factors: [root, pull])
+  moved = update(Incremental.empty(nothing(), DEFAULT_LIMITS), start)
+  assert opened_by(moved, []) == Some(point(0))
 }
 
 # The matrix of the whole system, with the poses first and every variable filled up to 3 numbers.
