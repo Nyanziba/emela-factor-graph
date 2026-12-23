@@ -44,6 +44,37 @@ result = Gnc.optimize(poses, odometry, suspects, DEFAULT_OPTIONS)
 
 少しずれた測定が混ざるだけなら、`Robust.huber` で因子を包むほうが軽く済みます。
 
+## 走りながら解く
+
+ロボットが動くたびに姿勢と測定が増えるときは、`Incremental` を使います。毎回すべてを解き直さず、新しい測定が影響する所だけを解き直します。
+
+```emela
+import FactorGraph.Incremental
+import FactorGraph.Incremental.{DEFAULT_LIMITS, Limits}
+
+start = Variables.of_kind(0, [])
+graph = Incremental.empty(start, DEFAULT_LIMITS)
+
+# 動くたびに：新しい姿勢の見込み guess と、その測定 factors を足す
+graph1 = Incremental.update(graph, |poses| Variables.added(poses, [guess]), factors)
+
+# 最新の姿勢だけを取り出す。全員分は Incremental.estimate(graph1)
+last = Incremental.estimate_of(graph1, [key])
+
+# key の姿勢がどれくらい不確かか（3×3）
+Incremental.covariance(graph1, [key])
+```
+
+- 渡した `graph` は変わりません。更新が `Open` で失敗したら、前の `graph` から続けられます
+- `DEFAULT_LIMITS` では、速さのために 1 mm ほどの変化を伝えません。走り終わったら、しきい値を 0 にして数回更新すると、まとめて解いた解になります
+
+```emela
+exact = Incremental.with_limits(graph1, Limits(relinearize: 0.0, update: 0.0))
+Incremental.update(exact, |poses| poses, [])
+```
+
+- 間違ったループを捨てる機能は、まだありません。走り終わったあとに `Gnc.optimize` を使ってください
+
 ## 手で解く
 
 上の例を、x だけで手で解きます。ロボットは 1 m ずつ 2 回進んだつもりですが、最初の位置から直接測ると、2 m ではなく 1.7 m でした。
