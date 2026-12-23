@@ -1,0 +1,195 @@
+import Factor.{Factor}
+import Gnc
+import Gnc.{Consensus, Suspect}
+import Lie.Se2
+import Lie.Se2.{Se2}
+import Linalg.Mat3
+import Linalg.Mat3.{Mat3}
+import Math
+import Optimizer
+import Optimizer.{Converged, DEFAULT_OPTIONS, Open}
+import Planar
+import Robust
+import Variables
+import Variables.{Key, State, Variables}
+
+fn close(a: Float, b: Float) -> Bool {
+  near(a, b, 1.0e-9 * (1.0 + b * b))
+}
+
+# Without `Float.abs`: emela 0.29.2 writes invalid C for it when the argument is a negative number
+# that is known at compile time.
+fn near(a: Float, b: Float, tolerance: Float) -> Bool {
+  a - b < tolerance && b - a < tolerance
+}
+
+fn forward(x: Float) -> Se2[Float] {
+  Se2.from_xy_angle(x, 0.0, 0.0)
+}
+
+# A walk around a square of 5 steps a side, and the poses that it really has.
+fn square() -> Variables[Se2[Float]] {
+  steps = List.range(0, 19).map(|i| {
+    Se2.from_xy_angle(1.0, 0.0, if i % 5 == 4 { 1.5707963267948966 } else { 0.0 })
+  })
+  Variables.of_kind(
+    0,
+    steps.fold(
+      [Se2.identity()],
+      |acc, s| acc match {
+        [p, ..] -> [p.compose(s), ..acc]
+        []      -> []
+      },
+    ).reverse(),
+  )
+}
+
+fn measured(
+  vs: Variables[Se2[Float]],
+  i: Int,
+  j: Int,
+  off: Se2[Float],
+) -> Factor[Variables[Se2[Float]]] {
+  (a, b) = (vs.key(i), vs.key(j))
+  z = vs.at(a).between(vs.at(b)).compose(off)
+  Planar.between(|s| s, a, b, z, Mat3.identity().scale(100.0))
+}
+
+fn odometry(vs: Variables[Se2[Float]]) -> List[Factor[Variables[Se2[Float]]]] {
+  bias = Se2.from_xy_angle(0.01, 0.0, 0.01)
+  [
+    Planar.prior(|s| s, vs.key(0), Se2.identity(), Mat3.identity().scale(100.0)),
+    ..List.range(0, 19).map(|i| measured(vs, i, i + 1, bias)),
+  ]
+}
+
+fn suspect[S](factor: Factor[S]) -> Suspect[S] {
+  Suspect(factor:, limit: Robust.limit_99(3))
+}
+
+fn consensus[S: State](
+  start: S,
+  trusted: List[Factor[S]],
+  suspects: List[Suspect[S]],
+) -> Consensus[S] {
+  Gnc.optimize(start, trusted, suspects, DEFAULT_OPTIONS) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+@test
+fn huber_is_smooth_at_its_limit() {
+  vs = Variables.of_kind(0, [forward(0.0)])
+  cost = |x: Float, limit: Float| {
+    f = Robust.huber(Planar.prior(|s| s, vs.key(0), forward(x), Mat3.identity()), limit)
+    (f.linearize)(vs)
+  }
+  # The cost is 9 without the loss.
+  assert cost(3.0, 9.0).cost == 9.0
+  # 2 * sqrt(4 * 9) - 4
+  assert close(cost(3.0, 4.0).cost, 8.0)
+  # The slope of the cost by x is 2 * x under the limit, and 2 * sqrt(limit) over it.
+  slope = |x: Float| (cost(x + 1.0e-4, 4.0).cost - cost(x - 1.0e-4, 4.0).cost) / 2.0e-4
+  assert near(slope(1.0), 2.0, 1.0e-6)
+  assert near(slope(3.0), 4.0, 1.0e-6)
+  # The vector is half the slope by a change of the pose, which goes the other way.
+  assert cost(3.0, 4.0).vectors.map(|v| close(v.x, -2.0)) == [True]
+}
+
+@test
+fn huber_lets_the_median_win() {
+  # The mean of 0, 0, 0, 0 and 10 is 2. With the loss of Huber, the false one pulls with the force
+  # of sqrt(limit) = 0.1, which the others share.
+  vs = Variables.of_kind(0, [forward(0.0)])
+  factors = [0.0, 0.0, 0.0, 0.0, 10.0].map(|x| {
+    Robust.huber(Planar.prior(|s| s, vs.key(0), forward(x), Mat3.identity()), 0.01)
+  })
+  result = Optimizer.optimize(vs, factors, DEFAULT_OPTIONS) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+  assert result.reason == Converged
+  assert near(result.state.at(vs.key(0)).translation().x, 0.025, 1.0e-5)
+}
+
+@test
+fn the_weight_of_a_suspect_is_continuous() {
+  [0.001, 1.0, 50.0].each(|m| {
+    (low, high) = (4.0 * m / (m + 1.0), 4.0 * (m + 1.0) / m)
+    assert Gnc.weight(low * 0.999999, 4.0, m) == 1.0
+    assert Gnc.weight(low * 1.000001, 4.0, m) > 0.99
+    assert Gnc.weight(high * 0.999999, 4.0, m) < 0.01
+    assert Gnc.weight(high * 1.000001, 4.0, m) == 0.0
+    # Between them it is sqrt(limit * m * (m + 1) / cost) - m, so at the limit:
+    assert near(Gnc.weight(4.0, 4.0, m), Math.sqrt(m * (m + 1.0)) - m, 1.0e-9)
+  })
+  assert Gnc.weight(0.0, 4.0, 1.0) == 1.0
+}
+
+@test
+fn leaves_out_false_loop_closures() {
+  vs = square()
+  none = Se2.identity()
+  good = [measured(vs, 0, 19, none), measured(vs, 1, 18, none), measured(vs, 2, 17, none)]
+  false_ones = [
+    measured(vs, 0, 10, Se2.from_xy_angle(4.0, -3.0, 1.0)),
+    measured(vs, 3, 15, Se2.from_xy_angle(-5.0, 1.0, -2.0)),
+  ]
+  trusted = odometry(vs)
+  result = consensus(vs, trusted, good.append(false_ones).map(|f| suspect(f)))
+  assert result.reason == Converged
+  assert result.weights == [1.0, 1.0, 1.0, 0.0, 0.0]
+  # The false ones have no effect at all.
+  clean = consensus(vs, trusted, good.map(|f| suspect(f)))
+  assert clean.weights == [1.0, 1.0, 1.0]
+  assert close(result.cost, clean.cost)
+  assert List.zip(result.state.to_list(), clean.state.to_list()).all(
+    |(a, b)| a.local(b).norm() < 1.0e-6,
+  )
+}
+
+@test
+fn without_suspects_it_is_the_plain_optimization() {
+  vs = square()
+  factors = [measured(vs, 0, 19, Se2.identity()), ..odometry(vs)]
+  plain = Optimizer.optimize(vs, factors, DEFAULT_OPTIONS) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+  result = consensus(vs, factors, [])
+  assert (result.cost, result.reason, result.weights) == (plain.cost, plain.reason, [])
+}
+
+@test
+fn a_variable_known_only_from_false_measurements_is_open() {
+  # Pose 1 is seen twice from pose 0, and the two do not agree with anything near them.
+  vs = Variables.of_kind(0, [forward(0.0), forward(0.0)])
+  see = |x: Float| {
+    suspect(Planar.between(|s| s, vs.key(0), vs.key(1), forward(x), Mat3.identity().scale(1.0e4)))
+  }
+  prior = Planar.prior(|s| s, vs.key(0), Se2.identity(), Mat3.identity())
+  found = |k: Key| Some(k)
+  key = {
+    Gnc.optimize(vs, [prior], [see(1.0), see(-1.0)], DEFAULT_OPTIONS)
+    None
+  } escape {
+    Open(key:) -> found(key)
+  }
+  assert key == Some(vs.key(1))
+}
+
+@test
+fn a_suspect_without_a_finite_cost_is_left_out() {
+  vs = square()
+  # The good ones miss the start a little, as measurements do. So their weights depend on how the
+  # search begins.
+  off = Se2.from_xy_angle(0.01, 0.0, 0.0)
+  good = [measured(vs, 0, 19, off), measured(vs, 1, 18, off)]
+  trusted = odometry(vs)
+  clean = consensus(vs, trusted, good.map(|f| suspect(f)))
+  [0.0 / 0.0, 1.0e160, 1.0e300].each(|x| {
+    broken = measured(vs, 2, 17, Se2.from_xy_angle(x, 0.0, 0.0))
+    result = consensus(vs, trusted, [broken, ..good].map(|f| suspect(f)))
+    assert result.reason == Converged
+    assert result.weights == [0.0, 1.0, 1.0]
+    assert close(result.cost, clean.cost)
+  })
+}

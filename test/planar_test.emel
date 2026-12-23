@@ -1,0 +1,116 @@
+import Autodiff.Dual
+import Autodiff.Dual.{Dual}
+import Factor
+import Factor.{Factor}
+import Lie.Se2
+import Lie.Se2.{Se2}
+import Linalg.Mat3
+import Linalg.Mat3.{Mat3}
+import Linalg.Matrix
+import Linalg.Matrix.{Matrix}
+import Linalg.Vec3.{Vec3}
+import Planar
+import Quadratic.{Quadratic}
+import Variables
+import Variables.{Variables}
+
+fn information() -> Mat3[Float] {
+  Mat3(
+    m00: 40.0,
+    m01: 3.0,
+    m02: -2.0,
+    m10: 3.0,
+    m11: 25.0,
+    m12: 5.0,
+    m20: -2.0,
+    m21: 5.0,
+    m22: 90.0,
+  )
+}
+
+fn to_matrix(m: Mat3[Float]) -> Matrix[Float] {
+  Matrix.from_rows([[m.m00, m.m01, m.m02], [m.m10, m.m11, m.m12], [m.m20, m.m21, m.m22]])
+}
+
+fn lifted(p: Se2[Float]) -> Se2[Dual[Float]] {
+  t = p.translation()
+  Se2.from_xy_angle(Dual.constant(t.x), Dual.constant(t.y), Dual.constant(p.angle()))
+}
+
+fn moved(p: Se2[Float], delta: List[Dual[Float]]) -> Se2[Dual[Float]] {
+  delta match {
+    [x, y, z] -> lifted(p).retract(Vec3(x:, y:, z:))
+    _         -> panic("a pose has three numbers")
+  }
+}
+
+fn log_of(p: Se2[Dual[Float]]) -> List[Dual[Float]] {
+  v = p.log()
+  [v.x, v.y, v.z]
+}
+
+fn largest_difference(a: Quadratic, b: Quadratic) -> Float {
+  assert a.tiles.length() == b.tiles.length()
+  assert a.vectors.length() == b.vectors.length()
+  tiles = a.tiles.zip(b.tiles).flat_map(|(x, y)| {
+    d = x.sub(y)
+    [d.m00, d.m01, d.m02, d.m10, d.m11, d.m12, d.m20, d.m21, d.m22]
+  })
+  vectors = a.vectors.zip(b.vectors).flat_map(|(x, y)| {
+    d = x.sub(y)
+    [d.x, d.y, d.z]
+  })
+  [a.cost - b.cost, ..tiles.append(vectors)].fold(0.0, |acc, x| Float.max(acc, Float.abs(x)))
+}
+
+fn poses() -> Variables[Se2[Float]] {
+  Variables.of_kind(
+    0,
+    [
+      Se2.from_xy_angle(1.0, -2.0, 0.4),
+      Se2.from_xy_angle(2.5, 0.5, -1.9),
+      Se2.from_xy_angle(-1.0, 0.25, 3.0),
+    ],
+  )
+}
+
+@test
+fn between_has_the_derivatives_of_its_residual() {
+  vs = poses()
+  measured = Se2.from_xy_angle(0.3, 1.2, -0.8)
+  [(0, 1), (1, 0), (1, 2), (2, 0)].each(|(i, j)| {
+    (a, b) = (vs.key(i), vs.key(j))
+    by_hand = Planar.between(|s| s, a, b, measured, information())
+    automatic = Factor.from_residual(
+      [a, b],
+      to_matrix(information()),
+      |s: Variables[Se2[Float]], ds| {
+        ds match {
+          [da, db] -> {
+            log_of(lifted(measured).between(moved(s.at(a), da).between(moved(s.at(b), db))))
+          }
+          _ -> []
+        }
+      },
+    )
+    # The elements go up to about 1000.
+    assert largest_difference((by_hand.linearize)(vs), (automatic.linearize)(vs)) < 1.0e-11
+  })
+}
+
+@test
+fn prior_has_the_derivatives_of_its_residual() {
+  vs = poses()
+  measured = Se2.from_xy_angle(0.3, 1.2, -0.8)
+  [0, 1, 2].each(|i| {
+    k = vs.key(i)
+    by_hand = Planar.prior(|s| s, k, measured, information())
+    automatic = Factor.from_residual([k], to_matrix(information()), |s: Variables[Se2[Float]], ds| {
+      ds match {
+        [d] -> log_of(lifted(measured).between(moved(s.at(k), d)))
+        _   -> []
+      }
+    })
+    assert largest_difference((by_hand.linearize)(vs), (automatic.linearize)(vs)) < 1.0e-11
+  })
+}

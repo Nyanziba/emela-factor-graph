@@ -1,0 +1,485 @@
+# A factor graph that grows, and its solution after each step (iSAM2, Kaess et al. 2012).
+#
+# ```emela
+# import FactorGraph.Incremental
+# import FactorGraph.Incremental.{DEFAULT_LIMITS}
+#
+# graph = Incremental.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+# # Each time the robot has moved, its next pose and the measurements of it.
+# graph1 = Incremental.update(graph, |poses| Variables.added(poses, [guess]), factors)
+# last = Incremental.estimate_of(graph1, [key])
+# ```
+#
+# Each factor is replaced by a quadratic function at the point `base`, and the estimate is `base`
+# moved by the solution of the linear system that these functions make. A variable of `base` moves
+# only when its change gets large. Then all factors that touch it are replaced again.
+# `Sparse.Growing` solves the system again only where something changed.
+#
+# Variables have a number here that never changes, in the order in which they came. It is the number
+# of the unknown in the system. So have the factors, whose number is that of the element.
+
+import Factor.{Factor}
+import Linalg.Cholesky
+import Linalg.Mat3.{Mat3}
+import Linalg.Matrix
+import Linalg.Matrix.{Matrix}
+import Linalg.Qr
+import Linalg.Vec3.{Vec3}
+import Linalg.Vector
+import Linalg.Vector.{Vector}
+import Optimizer.{Open}
+import Quadratic
+import Quadratic.{Quadratic}
+import Sparse.Element.{Element, tiles_for}
+import Sparse.Growing
+import Sparse.Growing.{Growing, Loose}
+import Sparse.Table
+import Sparse.Tile.{ORIGIN, ZERO}
+import Std.Array
+import Std.Array.{Array}
+import Variables.{Key, State}
+
+## How far the result may be from the solution of the whole graph. Both are compared with the largest
+## number in the change of a variable, so they are in its units: meters and radians for a pose.
+##
+## Over `relinearize`, the factors of a variable are replaced by new quadratic functions. Up to
+## `update`, a difference is not carried on to the variables that depend on it. If both are 0, an
+## update is one iteration of the Gauss-Newton method on the whole graph, up to rounding. Then a
+## change under 1e-9 still counts as none.
+pub type Limits(relinearize: Float, update: Float)
+  derive Eq, Show
+
+pub const DEFAULT_LIMITS = Limits(relinearize: 0.1, update: 0.001)
+
+## A graph and its solution. An update leaves the graph that it was given as it was.
+pub opaque type Incremental[S](
+  limits: Limits,
+  base: S,
+  # The numbers of the variables of each kind, and the name of each variable.
+  kinds: List[Numbered],
+  names: Array[Array[Key]],
+  factor_count: Int,
+  factors: Array[Array[Option[Factor[S]]]],
+  # Its solution is the change of each variable from `base`.
+  system: Growing,
+  # The variables whose change is over the limit.
+  far: List[Int],
+)
+
+type Numbered(id: Int, count: Int, numbers: Array[Array[Int]])
+
+# A change under this counts as rounding, also with limits of 0. Otherwise the graph would never stand
+# still. On a map of 3500 poses the estimate changes by 1e-12 from one update to the next in the end.
+const ROUNDING = 1.0e-9
+
+# No variable has this number.
+const NONE = -1
+
+## A graph without factors. The variables of `state` come in with the first update.
+pub fn empty[S: State](state: S, limits: Limits) -> Incremental[S] {
+  Incremental(
+    limits:,
+    base: state,
+    kinds: [],
+    names: Table.empty(),
+    factor_count: 0,
+    factors: Table.empty(),
+    system: Growing.empty(),
+    far: [],
+  )
+}
+
+## Adds variables and factors, and moves the solution. `grow` adds the new variables with their
+## first values, and must not change the others: it is not given their estimate. A factor can touch
+## old and new variables.
+##
+## An update without anything new is one more iteration. `Open` if the factors do not determine a
+## variable, or if one of them has a number that is not finite. Every new variable needs a factor that
+## comes with it.
+pub fn update[S: State](
+  graph: Incremental[S],
+  grow: fn(S) -> S fails {} uses {},
+  factors: List[Factor[S]],
+) -> Incremental[S] fails Open {
+  g = with_factors(relinearized(with_variables(graph, grow(graph.base))), factors)
+  system = Growing.solve(g.system, g.limits.update) escape {
+    Loose(unknown:) -> fail Open(key: Table.at(g.names, unknown))
+  }
+  Incremental(system:, far: Growing.moved_over(system, reach(g.limits)), ..g)
+}
+
+fn reach(limits: Limits) -> Float {
+  Float.max(limits.relinearize, ROUNDING)
+}
+
+## Whether a variable is now over `Limits.relinearize` away from where its factors were replaced by
+## quadratic functions, as it is after a measurement that moves much. The estimate is still on its
+## way to the solution then, and `covariance` and `increase` can be far off. Each update without
+## anything new is one more step of that way.
+pub fn is_moving[S](graph: Incremental[S]) -> Bool {
+  !graph.far.is_empty()
+}
+
+## The graph after updates without anything new, until it no longer `is_moving`. There are at most
+## `rounds` of them, as an update has no damping: a graph that is far from its solution may jump to
+## and fro for ever.
+pub fn settled[S: State](graph: Incremental[S], rounds: Int) -> Incremental[S] fails Open {
+  if rounds <= 0 || !is_moving(graph) {
+    graph
+  } else {
+    settled(update(graph, |s| s, []), rounds - 1)
+  }
+}
+
+## The graph with other limits, from its next update on. With limits of 0, `settled` leads from an
+## estimate that was good enough on the way to the exact solution.
+pub fn with_limits[S](graph: Incremental[S], limits: Limits) -> Incremental[S] {
+  far = List.range(0, Growing.size(graph.system)).filter(
+    |v| Growing.value(graph.system, v).any(|d| largest(d) > reach(limits)),
+  )
+  Incremental(limits:, far:, ..graph)
+}
+
+fn largest(v: Vec3[Float]) -> Float {
+  Float.max(Float.abs(v.x), Float.max(Float.abs(v.y), Float.abs(v.z)))
+}
+
+## The present values of all variables.
+pub fn estimate[S: State](graph: Incremental[S]) -> S {
+  deltas = graph.base.kinds().flat_map(|k| {
+    numbered(graph.kinds, k.id) match {
+      Some(own) -> List.range(0, own.count).flat_map(
+        |i| Growing.value(graph.system, Table.at(own.numbers, i)),
+      )
+      None -> List.range(0, k.count * tiles_for(k.dimension)).map(|_| ORIGIN)
+    }
+  })
+  (state, _) = graph.base.moved_by(deltas)
+  state
+}
+
+## The state with the present values of `keys`. The others have values from an earlier time. This is
+## for the pose that the next one starts from: it moves only these, where `estimate` moves all.
+pub fn estimate_of[S: State](graph: Incremental[S], keys: List[Key]) -> S {
+  graph.base.moved_at(changes_of(graph, distinct(keys.map(|k| number(graph.kinds, k)))))
+}
+
+# Each of `numbers` once.
+fn distinct(numbers: List[Int]) -> List[Int] {
+  numbers.sort().fold(
+    [],
+    |acc, n| acc match {
+      [m, ..] where m == n -> acc
+      _                    -> [n, ..acc]
+    },
+  )
+}
+
+fn changes_of[S](g: Incremental[S], variables: List[Int]) -> List[(Key, List[Vec3[Float]])] {
+  variables.map(|v| (Table.at(g.names, v), Growing.value(g.system, v)))
+}
+
+## The sum of the costs of all factors at the estimate. This looks at every factor.
+pub fn cost[S: State](graph: Incremental[S]) -> Float {
+  state = estimate(graph)
+  List.range(0, graph.factor_count).fold(
+    0.0,
+    |acc, i| acc + (factor(graph.factors, i).linearize)(state).cost,
+  )
+}
+
+fn factor[S](factors: Array[Array[Option[Factor[S]]]], index: Int) -> Factor[S] {
+  Table.at(factors, index) match {
+    Some(f) -> f
+    None    -> panic("Incremental: there is no factor #{index}")
+  }
+}
+
+# What came.
+
+fn with_variables[S: State](graph: Incremental[S], base: S) -> Incremental[S] {
+  kinds = base.kinds()
+  old = graph.kinds.all(|own| kinds.any(|k| k.id == own.id && k.count >= own.count))
+  if !old {
+    panic("Incremental.update: `grow` took variables away")
+  }
+  kinds.fold(Incremental(base:, ..graph), |g, k| {
+    own = numbered(g.kinds, k.id) match {
+      Some(n) -> n
+      None    -> Numbered(id: k.id, count: 0, numbers: Table.empty())
+    }
+    added = List.range(own.count, k.count)
+    if added.is_empty() {
+      g
+    } else {
+      first = Growing.size(g.system)
+      size = tiles_for(k.dimension)
+      blank = Key(kind: 0, index: 0, dimension: 0)
+      (names, numbers) = (
+        added.fold(
+          Table.grown(g.names, first + added.length(), blank),
+          |t, i| Table.set(
+            t,
+            first + i - own.count,
+            Key(kind: k.id, index: i, dimension: k.dimension),
+          ),
+        ),
+        added.fold(
+          Table.grown(own.numbers, k.count, NONE),
+          |t, i| Table.set(t, i, first + i - own.count),
+        ),
+      )
+      Incremental(
+        kinds: with_kind(g.kinds, Numbered(id: k.id, count: k.count, numbers:)),
+        names:,
+        system: Growing.with_unknowns(g.system, added.map(|_| size)),
+        ..g,
+      )
+    }
+  })
+}
+
+fn numbered(kinds: List[Numbered], id: Int) -> Option[Numbered] {
+  kinds match {
+    []          -> None
+    [k, ..rest] -> if k.id == id { Some(k) } else { numbered(rest, id) }
+  }
+}
+
+fn with_kind(kinds: List[Numbered], kind: Numbered) -> List[Numbered] {
+  kinds match {
+    []          -> [kind]
+    [k, ..rest] -> if k.id == kind.id { [kind, ..rest] } else { [k, ..with_kind(rest, kind)] }
+  }
+}
+
+fn number(kinds: List[Numbered], key: Key) -> Int {
+  numbered(kinds, key.kind) match {
+    Some(k) where key.index >= 0 && key.index < k.count -> Table.at(k.numbers, key.index)
+    _ -> panic("Incremental was given #{key}, which is not in the state")
+  }
+}
+
+fn has_repeated(keys: List[Key]) -> Bool {
+  keys match {
+    []          -> False
+    [k, ..rest] -> rest.any(|o| o == k) || has_repeated(rest)
+  }
+}
+
+# Moves the variables of `base` whose change is large, and replaces the factors that touch them.
+fn relinearized[S: State](g: Incremental[S]) -> Incremental[S] fails Open {
+  if g.far.is_empty() {
+    g
+  } else {
+    base = g.base.moved_at(changes_of(g, g.far))
+    replaced = Growing.elements_at(g.system, g.far).map(
+      |i| (i, element_at(factor(g.factors, i), base)),
+    )
+    system = Growing.with_replaced(Growing.cleared(g.system, g.far), replaced)
+    Incremental(base:, system:, far: [], ..g)
+  }
+}
+
+fn with_factors[S](g: Incremental[S], added: List[Factor[S]]) -> Incremental[S] fails Open {
+  elements = added.map(|f| {
+    if has_repeated(f.keys) {
+      panic("Incremental.update was given a factor with the same variable twice: #{f.keys}")
+    }
+    (f.keys.map(|k| number(g.kinds, k)), element_at(f, g.base))
+  })
+  count = g.factor_count + added.length()
+  factors = added.enumerate().fold(
+    Table.grown(g.factors, count, None),
+    |t, (i, f)| Table.set(t, g.factor_count + i, Some(f)),
+  )
+  Incremental(system: Growing.with_elements(g.system, elements), factors:, factor_count: count, ..g)
+}
+
+# The quadratic function of a factor at `state`. A cost that is not finite would make every value
+# that hangs together with its variables not a number, without a sign.
+fn element_at[S](f: Factor[S], state: S) -> Element fails Open {
+  q = (f.linearize)(state)
+  if q.cost - q.cost == 0.0 {
+    q.element()
+  } else {
+    f.keys match {
+      [key, ..] -> fail Open(key:)
+      []        -> panic("Incremental.update was given a factor without variables")
+    }
+  }
+}
+
+# Covariances, and what follows from them.
+
+## The covariance of the changes of `keys` together, in the order given. The changes are those of
+## `Variable.moved` at the point where the factors were last replaced by quadratic functions. This is
+## within `Limits.relinearize` of the estimate, unless the graph `is_moving`.
+pub fn covariance[S](graph: Incremental[S], keys: List[Key]) -> Matrix[Float] {
+  blocks = Growing.inverse_blocks(graph.system, keys.map(|k| number(graph.kinds, k)))
+  assembled(Array.from_list(blocks.map(Array.from_list)), keys)
+}
+
+# The matrix with the given blocks of 3 by 3, without the elements that fill the variables `keys` up
+# to a multiple of three.
+fn assembled(blocks: Array[Array[Mat3[Float]]], keys: List[Key]) -> Matrix[Float] {
+  at = Array.from_list(numbers_of(keys, 0))
+  n = at.size()
+  Matrix.tabulate(n, n, |i, j| {
+    (a, b) = (at.get(i).or(0), at.get(j).or(0))
+    blocks.get(a / 3).and_then(|row| row.get(b / 3)) match {
+      Some(m) -> element(m, a % 3, b % 3)
+      None    -> panic("Incremental: there is no block")
+    }
+  })
+}
+
+## How much the least sum of costs would grow if `factors` came in. This costs about as much as the
+## covariance of their variables, and changes nothing. All variables must be in the graph already.
+##
+## A measurement that agrees with the graph adds little, however uncertain the graph is there. One
+## that is false adds much more than its limit; see `Robust.limit_9999`.
+##
+## The number is exact when all residuals are linear and the estimate is the solution. Otherwise it
+## is as good as the quadratic functions that the graph has for its factors: a large one says only
+## that the factors do not fit, and no number says much while the graph `is_moving`. It is infinite
+## if a cost of `factors` is not a number, or so large that rounding could hide the answer.
+pub fn increase[S: State](graph: Incremental[S], factors: List[Factor[S]]) -> Float {
+  increase_at(marginal(graph, factors.flat_map(|f| f.keys)), factors)
+}
+
+# A cost over this is that of a measurement which is 30 million standard deviations off.
+const MOST_COST = 1.0e15
+
+## What a graph knows of a few variables: the point where its factors were replaced by quadratic
+## functions, the changes from there to the estimate, and their covariance.
+pub opaque type Marginal[S](
+  keys: List[Key],
+  base: S,
+  changes: Array[Float],
+  covariance: Matrix[Float],
+)
+
+## The marginal of the variables `keys`. It is for the increases of several lists of factors: with
+## it, the covariance is computed once for all of them.
+pub fn marginal[S: State](graph: Incremental[S], keys: List[Key]) -> Marginal[S] {
+  changes = changes_of(graph, distinct(keys.map(|k| number(graph.kinds, k))))
+  names = changes.map(|(k, _)| k)
+  Marginal(
+    keys: names,
+    base: graph.base,
+    changes: Array.from_list(
+      changes.flat_map(|(k, d)| d.flat_map(|v| [v.x, v.y, v.z]).take(k.dimension)),
+    ),
+    covariance: covariance(graph, names),
+  )
+}
+
+## The `increase` of the graph that `m` is of. All variables of `factors` must be in `m`.
+pub fn increase_at[S: State](m: Marginal[S], factors: List[Factor[S]]) -> Float {
+  factors.find(|f| has_repeated(f.keys)) match {
+    Some(f) -> panic(
+      "Incremental.increase was given a factor with the same variable twice: #{f.keys}",
+    )
+    None -> ()
+  }
+  touched = factors.flat_map(|f| f.keys)
+  touched.find(|k| !m.keys.any(|own| own == k)) match {
+    Some(k) -> panic("Incremental.increase_at was given #{k}, which is not in the marginal")
+    None    -> ()
+  }
+  used = m.keys.map(|k| (k, touched.any(|t| t == k)))
+  keys = used.filter_map(|(k, u)| if u { Some(k) } else { None })
+  rows = used.flat_map(|(k, u)| List.range(0, k.dimension).map(|_| u)).enumerate().filter_map(
+    |(i, u)| if u { Some(i) } else { None },
+  )
+  at = Array.from_list(rows)
+  n = at.size()
+  c = Matrix.tabulate(n, n, |i, j| m.covariance.get(at.get(i).or(0), at.get(j).or(0)).or(0.0))
+  # The quadratic functions are those at the point of the graph, and not at the estimate. Where a map
+  # as a whole hangs only on a weak prior, `C` is large in that direction. Factors that are linear at
+  # another point take a little of this for freedom between their variables, and all of them fit.
+  quadratics = factors.map(|f| (f.linearize)(m.base))
+  (h, slope) = summed(factors.map(|f| f.keys).zip(quadratics), keys)
+  # The cost and the gradient at the estimate.
+  d = Vector.from_list(rows.map(|i| m.changes.get(i).or(0.0)))
+  hd = h.mul_vec(d)
+  g = slope.add(hd)
+  cost = quadratics.fold(0.0, |acc, q| acc + q.cost) + slope.dot(d) + g.dot(d)
+  # With the covariance `C = L L^T`, a change `L z` costs the graph `z^T z`. With `H` and `g` of the new
+  # factors, and with `v = L^T g`, the least sum is `cost - v^T (I + L^T H L)^-1 v`. This keeps small
+  # numbers exact next to a large uncertainty of the whole map. There, rounding can hide the `I`, and
+  # `Cholesky` would find that the matrix in the middle is not positive definite.
+  grown = Cholesky.factor(c).and_then(|root| {
+    l = Cholesky.lower(root)
+    turned = l.transpose()
+    v = turned.mul_vec(g)
+    whole = Matrix.identity(n).add(turned.mul(h).mul(l))
+    Qr.factor(whole).solve(v).map(|y| cost - v.dot(y))
+  })
+  grown match {
+    Some(x) where cost <= MOST_COST && !Float.is_nan(x) -> x
+    _                                                   -> 1.0 / 0.0
+  }
+}
+
+# The matrix and the vector of the sum of some quadratic functions, each with its variables. The
+# result is in the order of `keys`.
+fn summed(parts: List[(List[Key], Quadratic)], keys: List[Key]) -> (Matrix[Float], Vector[Float]) {
+  tiles = keys.flat_map(|k| List.range(0, tiles_for(k.dimension)).map(|_| k)).enumerate()
+  size = tiles.length()
+  placed = parts.map(|(own, q)| {
+    rows = own.flat_map(|k| tiles.filter_map(|(at, t)| if t == k { Some(at) } else { None }))
+    (rows, q)
+  })
+  blocks = placed.fold(Array.repeat(ZERO, size * size), |t, (own, q)| {
+    pairs = own.enumerate().flat_map(|(i, row)| own.take(i + 1).map(|column| (row, column)))
+    pairs.zip(q.tiles).fold(t, |t1, ((row, column), m)| {
+      t2 = plus(t1, size * row + column, m)
+      if row == column { t2 } else { plus(t2, size * column + row, m.transpose()) }
+    })
+  })
+  vectors = placed.fold(Array.repeat(ORIGIN, size), |t, (own, q)| {
+    own.zip(q.vectors).fold(t, |t1, (row, v)| t1.set(row, t1.get(row).or(ORIGIN).add(v)))
+  })
+  rows = Array.from_list(List.range(0, size).map(|i| blocks.slice(size * i, size * (i + 1))))
+  at = numbers_of(keys, 0)
+  (
+    assembled(rows, keys),
+    Vector.from_list(at.map(|i| coordinate(vectors.get(i / 3).or(ORIGIN), i % 3))),
+  )
+}
+
+fn plus(t: Array[Mat3[Float]], index: Int, m: Mat3[Float]) -> Array[Mat3[Float]] {
+  t.set(index, t.get(index).or(ZERO).add(m))
+}
+
+# The numbers of the variables `keys`, when each is filled up to a multiple of three. `first` is that
+# of the first one.
+fn numbers_of(keys: List[Key], first: Int) -> List[Int] {
+  keys match {
+    [] -> []
+    [k, ..rest] -> {
+      List.range(first, first + k.dimension).append(
+        numbers_of(rest, first + 3 * tiles_for(k.dimension)),
+      )
+    }
+  }
+}
+
+fn element(m: Mat3[Float], row: Int, column: Int) -> Float {
+  v = row match {
+    0 -> Vec3(x: m.m00, y: m.m01, z: m.m02)
+    1 -> Vec3(x: m.m10, y: m.m11, z: m.m12)
+    _ -> Vec3(x: m.m20, y: m.m21, z: m.m22)
+  }
+  coordinate(v, column)
+}
+
+fn coordinate(v: Vec3[Float], index: Int) -> Float {
+  index match {
+    0 -> v.x
+    1 -> v.y
+    _ -> v.z
+  }
+}

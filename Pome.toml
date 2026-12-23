@@ -1,0 +1,19 @@
+[pome]
+name = "github.com/Nyanziba/emela-factor-graph"
+module = "FactorGraph"
+version = "0.1.0"
+emela = "0.29.2"
+
+[dependencies]
+"github.com/Nyanziba/emath/autodiff" = "v0.1.0"
+"github.com/Nyanziba/emath/lie" = "v0.1.0"
+"github.com/Nyanziba/emath/linalg" = "v0.1.0"
+"github.com/Nyanziba/emath/sparse" = "v0.1.0"
+"github.com/Nyanziba/x/math" = "v0.1.0"
+
+[replace]
+"github.com/Nyanziba/emath/autodiff" = { path = "../emath/autodiff" }
+"github.com/Nyanziba/emath/lie" = { path = "../emath/lie" }
+"github.com/Nyanziba/emath/linalg" = { path = "../emath/linalg" }
+"github.com/Nyanziba/emath/sparse" = { path = "../emath/sparse" }
+"github.com/Nyanziba/x/math" = { path = "../emela-x/math" }

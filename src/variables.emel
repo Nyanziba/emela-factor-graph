@@ -1,0 +1,186 @@
+# The unknowns of a factor graph.
+#
+# ```emela
+# import FactorGraph.Variables
+#
+# poses = Variables.of_kind(0, [Se2.identity(), Se2.from_xy_angle(1.0, 0.0, 0.0)])
+# poses.key(1) # names the second pose
+# ```
+#
+# Variables of one type are held together, as `Variables[V]`. A graph of poses alone uses it as its
+# state. A graph that also has other variables puts one `Variables` for each kind in a type of its
+# own, or in a `Both`, so each factor reads a variable with its own type.
+
+import Lie.Se2.{Se2}
+import Linalg.Vec2.{Vec2}
+import Linalg.Vec3.{Vec3}
+import Math.Numeric.{Real}
+import Sparse.Element.{tiles_for}
+import Std.Array
+import Std.Array.{Array}
+
+## Something that the optimization can move. A change is a vector of `dimension` numbers.
+pub trait Variable {
+  ## The same for every value of the type.
+  fn dimension(self) -> Int
+  ## The value after the change `delta`, given in groups of three. The last group is filled up with
+  ## zeros.
+  fn moved(self, delta: List[Vec3[Float]]) -> Self
+}
+
+impl Se2[T: Real]: Variable {
+  fn dimension(self) { 3 }
+  fn moved(self, delta) {
+    delta match {
+      [d, ..] -> self.retract(
+        Vec3(x: Real.from_float(d.x), y: Real.from_float(d.y), z: Real.from_float(d.z)),
+      )
+      [] -> self
+    }
+  }
+}
+
+impl Vec2[T: Real]: Variable {
+  fn dimension(self) { 2 }
+  fn moved(self, delta) {
+    delta match {
+      [d, ..] -> self.add(Vec2(x: Real.from_float(d.x), y: Real.from_float(d.y)))
+      []      -> self
+    }
+  }
+}
+
+impl Vec3[T: Real]: Variable {
+  fn dimension(self) { 3 }
+  fn moved(self, delta) {
+    delta match {
+      [d, ..] -> self.add(
+        Vec3(x: Real.from_float(d.x), y: Real.from_float(d.y), z: Real.from_float(d.z)),
+      )
+      [] -> self
+    }
+  }
+}
+
+## The name of one variable.
+pub type Key(kind: Int, index: Int, dimension: Int)
+  derive Eq, Show
+
+## How many variables of a kind there are, and the dimension of each.
+pub type Kind(id: Int, count: Int, dimension: Int)
+  derive Eq, Show
+
+## All variables of a graph.
+pub trait State {
+  ## The kinds, in the order in which `moved_by` takes their changes. No two have the same `id`.
+  fn kinds(self) -> List[Kind]
+  ## The state after the change at the head of `delta`, and what is left of `delta`. Each variable
+  ## takes one element for every three dimensions, rounded up.
+  fn moved_by(self, delta: List[Vec3[Float]]) -> (Self, List[Vec3[Float]])
+  ## The state after the changes of some variables. Each has one element for every three dimensions,
+  ## rounded up. Those of kinds that the state does not have are left out.
+  fn moved_at(self, changes: List[(Key, List[Vec3[Float]])]) -> Self
+}
+
+## The variables of one kind.
+pub opaque type Variables[V](kind: Int, items: Array[V])
+  derive Eq, Show
+
+## The variables with the first values `values`. Each kind in a graph has a `kind` of its own.
+pub fn of_kind[V](kind: Int, values: List[V]) -> Variables[V] {
+  Variables(kind:, items: Array.from_list(values))
+}
+
+## The variables with `values` after the present ones, which keep their names.
+pub fn added[V](vs: Variables[V], values: List[V]) -> Variables[V] {
+  Variables(items: vs.items.append(Array.from_list(values)), ..vs)
+}
+
+pub fn to_list[V](vs: Variables[V]) -> List[V] {
+  vs.items.to_list()
+}
+
+pub fn size[V](vs: Variables[V]) -> Int {
+  vs.items.size()
+}
+
+## The name of the variable at `index` (0-based). A defect if out of range.
+pub fn key[V: Variable](vs: Variables[V], index: Int) -> Key {
+  vs.items.get(index) match {
+    Some(v) -> Key(kind: vs.kind, index:, dimension: v.dimension())
+    None    -> panic("Variables.key was given #{index}, and there are #{size(vs)} variables")
+  }
+}
+
+## The present value of a variable. A defect if `key` is of another kind or out of range.
+pub fn at[V](vs: Variables[V], key: Key) -> V {
+  vs.items.get(key.index) match {
+    Some(v) where key.kind == vs.kind -> v
+    _ -> panic(
+      "Variables.at was given #{key}, and has #{size(vs)} variables of the kind #{vs.kind}",
+    )
+  }
+}
+
+impl Variables[V: Variable]: State {
+  fn kinds(self) {
+    dimension = self.items.get(0).map(|v| v.dimension()).or(0)
+    [Kind(id: self.kind, count: self.items.size(), dimension:)]
+  }
+  fn moved_by(self, delta) {
+    count = self.items.get(0).map(|v| tiles_for(v.dimension())).or(0)
+    (items, rest) = self.items.fold(([], delta), |(acc, left), v| {
+      (own, left1) = split(left, count)
+      ([v.moved(own), ..acc], left1)
+    })
+    (Variables(kind: self.kind, items: Array.from_list(items.reverse())), rest)
+  }
+  fn moved_at(self, changes) {
+    own = changes.filter(|(key, _)| key.kind == self.kind)
+    Variables(kind: self.kind, items: items_moved_at(self.items, own))
+  }
+}
+
+# On its own, so that only the first change copies the array.
+fn items_moved_at[V: Variable](
+  items: Array[V],
+  changes: List[(Key, List[Vec3[Float]])],
+) -> Array[V] {
+  changes match {
+    [] -> items
+    [(key, delta), ..rest] -> items.get(key.index) match {
+      Some(v) -> items_moved_at(items.set(key.index, v.moved(delta)), rest)
+      None -> panic("Variables.moved_at was given #{key}, and there are #{items.size()} variables")
+    }
+  }
+}
+
+fn split[A](xs: List[A], count: Int) -> (List[A], List[A]) {
+  if count == 0 {
+    ([], xs)
+  } else {
+    xs match {
+      [x, ..xs1] -> {
+        (own, rest) = split(xs1, count - 1)
+        ([x, ..own], rest)
+      }
+      [] -> ([], [])
+    }
+  }
+}
+
+## A state made of two.
+pub type Both[A, B](first: A, second: B)
+  derive Eq, Show
+
+impl Both[A: State, B: State]: State {
+  fn kinds(self) { self.first.kinds().append(self.second.kinds()) }
+  fn moved_by(self, delta) {
+    (first, rest) = self.first.moved_by(delta)
+    (second, rest1) = self.second.moved_by(rest)
+    (Both(first:, second:), rest1)
+  }
+  fn moved_at(self, changes) {
+    Both(first: self.first.moved_at(changes), second: self.second.moved_at(changes))
+  }
+}

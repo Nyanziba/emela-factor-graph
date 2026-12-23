@@ -1,0 +1,886 @@
+import Factor
+import Factor.{Factor}
+import Gnc.{Suspect}
+import Guarded
+import Guarded.{Guarded}
+import Incremental
+import Incremental.{DEFAULT_LIMITS, Incremental, Limits}
+import Lie.Se2
+import Lie.Se2.{Se2}
+import Linalg.Mat3
+import Linalg.Mat3.{Mat3}
+import Linalg.Matrix
+import Linalg.Vec2.{Vec2}
+import Linalg.Vec3.{Vec3}
+import Linalg.Vector
+import Linalg.Vector.{Vector}
+import Optimizer.{Open}
+import Planar
+import Robust
+import Variables
+import Variables.{Both, Key, State, Variable, Variables}
+
+# Linear factors.
+
+# Four numbers, so two tiles of which the second one is filled up.
+type Four(a: Float, b: Float, c: Float, d: Float)
+
+impl Four: Variable {
+  fn dimension(self) { 4 }
+  fn moved(self, delta) {
+    delta match {
+      [p, q] -> Four(a: self.a + p.x, b: self.b + p.y, c: self.c + p.z, d: self.d + q.x)
+      _      -> panic("Four was given #{delta.length()} elements")
+    }
+  }
+}
+
+fn small(index: Int) -> Key {
+  Key(kind: 0, index:, dimension: 2)
+}
+
+fn large(index: Int) -> Key {
+  Key(kind: 1, index:, dimension: 4)
+}
+
+fn numbers(s: Both[Variables[Vec2[Float]], Variables[Four]], k: Key) -> Vector[Float] {
+  Vector.from_list(
+    if k.kind == 0 {
+      v = s.first.at(k)
+      [v.x, v.y]
+    } else {
+      v = s.second.at(k)
+      [v.a, v.b, v.c, v.d]
+    },
+  )
+}
+
+fn random(seed: Int) -> Float {
+  a = Int.bit_and(seed * 1103515245 + 12345, 2147483647)
+  b = Int.bit_and(Int.bit_xor(a, Int.shift_right(a, 11)) * 69069 + 1, 2147483647)
+  Float.from_int(b % 2001 - 1000) / 1000.0
+}
+
+# The residual `sum(J * x) - z` with `rows` numbers, and `J` and `z` at random.
+fn linear(
+  seed: Int,
+  rows: Int,
+  keys: List[Key],
+) -> Factor[Both[Variables[Vec2[Float]], Variables[Four]]] {
+  jacobians = keys.enumerate().map(
+    |(n, k)| Matrix.tabulate(rows, k.dimension, |i, j| {
+      random(seed * 1009 + 101 * n + 11 * i + j) + if i == j { 2.0 } else { 0.0 }
+    }),
+  )
+  z = Vector.tabulate(rows, |i| 3.0 * random(seed * 1013 + i))
+  information = Matrix.tabulate(rows, rows, |i, j| {
+    if i == j { 1.0 + Float.from_int(i) } else { 0.25 }
+  })
+  Factor.from_jacobians(keys, information, |s: Both[Variables[Vec2[Float]], Variables[Four]]| {
+    r = keys.zip(jacobians).fold(z.scale(-1.0), |acc, (k, j)| acc.add(j.mul_vec(numbers(s, k))))
+    (r, jacobians)
+  })
+}
+
+@test
+fn the_increase_is_what_the_least_sum_of_costs_grows_by() {
+  state = Both(
+    first: Variables.of_kind(0, List.range(0, 3).map(|_| Vec2(x: 0.0, y: 0.0))),
+    second: Variables.of_kind(1, List.range(0, 3).map(|_| Four(a: 0.0, b: 0.0, c: 0.0, d: 0.0))),
+  )
+  # `large(2)` is known only roughly, and through `small(2)`.
+  factors = [
+    linear(1, 2, [small(0)]),
+    linear(2, 4, [large(0)]),
+    linear(3, 2, [small(0), small(1)]),
+    linear(4, 4, [small(1), large(1)]),
+    linear(5, 4, [large(1), large(0)]),
+    linear(6, 2, [small(2), small(1)]),
+    linear(7, 4, [large(2), small(2)]),
+  ]
+  added = |g: Incremental[Both[Variables[Vec2[Float]], Variables[Four]]], fs| {
+    Incremental.update(g, |s| s, fs) escape { Open(key:) -> panic("#{key} is open") }
+  }
+  graph = added(Incremental.empty(state, Limits(relinearize: 0.0, update: 0.0)), factors)
+  before = Incremental.cost(graph)
+  all = Incremental.marginal(
+    graph,
+    [large(2), small(0), large(1), small(2), small(1), large(0), small(0)],
+  )
+  [
+    [linear(20, 2, [small(1)])],
+    [linear(21, 4, [large(2)])],
+    [linear(22, 3, [large(2), small(0)])],
+    [linear(23, 1, [small(0), large(2)])],
+    [linear(24, 5, [large(1), small(2), large(0)])],
+    [linear(25, 2, [small(1), small(0)]), linear(26, 4, [large(2), small(1)])],
+    [linear(27, 2, [small(1)]), linear(28, 2, [small(1)])],
+  ].each(|fs| {
+    grown = Incremental.cost(added(graph, fs)) - before
+    assert grown > 0.1
+    assert Float.abs(Incremental.increase(graph, fs) - grown) < 1.0e-9 * (1.0 + grown)
+    assert Float.abs(Incremental.increase_at(all, fs) - grown) < 1.0e-9 * (1.0 + grown)
+  })
+  assert Incremental.increase(graph, []) == 0.0
+}
+
+# Two laps around a square of 5 steps a side.
+
+fn pose(index: Int) -> Key {
+  Key(kind: 0, index:, dimension: 3)
+}
+
+fn step(k: Int) -> Se2[Float] {
+  Se2.from_xy_angle(1.0, 0.0, if k % 5 == 4 { 1.5707963267948966 } else { 0.0 })
+}
+
+fn between(i: Int, j: Int, z: Se2[Float], information: Float) -> Factor[Variables[Se2[Float]]] {
+  Planar.between(|s| s, pose(i), pose(j), z, Mat3.identity().scale(information))
+}
+
+# Pose `k + 20` is where pose `k` was.
+fn loop_at(k: Int, off: Se2[Float]) -> Suspect[Variables[Se2[Float]]] {
+  Suspect(factor: between(k, k + 20, off, 400.0), limit: Robust.limit_9999(3))
+}
+
+fn good(k: Int) -> Suspect[Variables[Se2[Float]]] {
+  loop_at(k, Se2.identity())
+}
+
+# What pose `k + 20` would measure if the second lap lay `off` beside the first. All of these with the
+# same `off` agree with each other.
+fn shifted(k: Int, off: Se2[Float]) -> Se2[Float] {
+  here = List.range(0, k).fold(Se2.identity(), |p, i| p.compose(step(i)))
+  here.between(off.compose(here))
+}
+
+# This is close enough to be believed after a lap.
+fn beside(k: Int) -> Se2[Float] {
+  shifted(k, Se2.from_xy_angle(2.0, -1.0, 0.3))
+}
+
+fn near_miss(k: Int) -> Suspect[Variables[Se2[Float]]] {
+  loop_at(k, beside(k))
+}
+
+# Another place for each `n`, so that no two of these agree.
+fn far_off(k: Int, n: Int) -> Suspect[Variables[Se2[Float]]] {
+  loop_at(k, Se2.from_xy_angle(-30.0 + 7.0 * Float.from_int(n), 20.0, 2.0))
+}
+
+fn factors_of(k: Int) -> List[Factor[Variables[Se2[Float]]]] {
+  if k == 0 {
+    [Planar.prior(|s| s, pose(0), Se2.identity(), Mat3.identity().scale(100.0))]
+  } else {
+    [between(k - 1, k, step(k - 1).compose(Se2.from_xy_angle(0.01, 0.0, 0.005)), 100.0)]
+  }
+}
+
+fn guess(graph: Incremental[Variables[Se2[Float]]], k: Int) -> Se2[Float] {
+  if k == 0 {
+    Se2.identity()
+  } else {
+    last = pose(k - 1)
+    Incremental.estimate_of(graph, [last]).at(last).compose(step(k - 1))
+  }
+}
+
+fn updated(
+  map: Guarded[Variables[Se2[Float]]],
+  k: Int,
+  suspects: List[Suspect[Variables[Se2[Float]]]],
+) -> Guarded[Variables[Se2[Float]]] {
+  next = guess(Guarded.graph(map), k)
+  Guarded.update(map, |s| Variables.added(s, [next]), factors_of(k), suspects) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+# The poses from `from` to `to - 1`, with the suspects that `suspects` gives for each.
+fn walked(
+  map: Guarded[Variables[Se2[Float]]],
+  from: Int,
+  to: Int,
+  suspects: fn(Int) -> List[Suspect[Variables[Se2[Float]]]],
+) -> Guarded[Variables[Se2[Float]]] {
+  List.range(from, to).fold(map, |m, k| updated(m, k, suspects(k)))
+}
+
+fn nothing() -> Guarded[Variables[Se2[Float]]] {
+  Guarded.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+}
+
+fn estimate(map: Guarded[Variables[Se2[Float]]]) -> Variables[Se2[Float]] {
+  Incremental.estimate(Guarded.graph(map))
+}
+
+fn difference(a: Variables[Se2[Float]], b: Variables[Se2[Float]]) -> Float {
+  assert a.size() == b.size()
+  a.to_list().zip(b.to_list()).fold(0.0, |acc, (p, q)| Float.max(acc, p.local(q).norm()))
+}
+
+# A straight way, and then a lap that is closed. This bends the lap, but not so far that a factor is
+# linearized again. The first pose is known with `information`.
+fn closed_lap(way: Int, information: Float) -> Incremental[Variables[Se2[Float]]] {
+  ahead = |k: Int| if k < way { Se2.from_xy_angle(1.0, 0.0, 0.0) } else { step(k - way) }
+  off = |k: Int| if k < way { Se2.identity() } else { Se2.from_xy_angle(0.01, 0.0, 0.005) }
+  start = List.range(0, way + 20).fold(
+    Variables.of_kind(0, [Se2.identity()]),
+    |s, k| Variables.added(s, [s.at(pose(k)).compose(ahead(k))]),
+  )
+  steps = List.range(0, way + 20).map(|k| between(k, k + 1, ahead(k).compose(off(k)), 100.0))
+  first = Planar.prior(|s| s, pose(0), Se2.identity(), Mat3.identity().scale(information))
+  factors = [first, between(way, way + 20, Se2.identity(), 400.0), ..steps]
+  Incremental.update(Incremental.empty(start, DEFAULT_LIMITS), |s| s, factors) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+@test
+fn the_increase_does_not_depend_on_where_the_whole_map_is() {
+  # A closure looks only at the way between its two poses. How sure the place of the lap is says
+  # nothing about it.
+  asked = |way: Int| {
+    fits = between(way, way + 20, Se2.identity(), 400.0)
+    is_false = between(way + 3, way + 12, Se2.from_xy_angle(4.0, 2.0, 1.0), 400.0)
+    [[fits], [is_false], [Factor.scaled(is_false, 1.0e4), fits]]
+  }
+  graph = closed_lap(0, 100.0)
+  assert !Incremental.is_moving(graph)
+  increases = asked(0).map(|fs| Incremental.increase(graph, fs))
+  [(0, 0.01), (0, 1.0e-6), (100, 100.0)].each(|(way, information)| {
+    other = closed_lap(way, information)
+    asked(way).zip(increases).each(|(fs, x)| {
+      assert Float.abs(Incremental.increase(other, fs) - x) < 1.0e-4 * (1.0 + x)
+    })
+  })
+}
+
+@test
+fn what_is_left_out_never_touches_the_graph() {
+  closed = |k: Int| if k < 20 { [] } else { [good(k - 20)] }
+  with_false = |k: Int| {
+    if k < 20 { [] } else { [far_off(k - 20, k), good(k - 20), far_off((k - 20) / 2, k - 20)] }
+  }
+  clean = walked(nothing(), 0, 30, closed)
+  map = walked(nothing(), 0, 30, with_false)
+  assert Guarded.used(clean) == List.range(0, 10).map(|_| True)
+  assert Guarded.used(map) == List.range(0, 10).flat_map(|_| [False, True, False])
+  assert estimate(map) == estimate(clean)
+  # Measurements that are far off agree with nothing.
+  assert !Guarded.needs_review(map)
+  assert Float.abs(Guarded.cost(map) - Guarded.cost(clean) - 20.0 * Robust.limit_9999(3)) < 1.0e-9
+}
+
+# A false loop closure at pose 21, and good ones after it.
+fn misled(count: Int) -> Guarded[Variables[Se2[Float]]] {
+  walked(nothing(), 0, count, |k| {
+    if k < 21 { [] } else { if k == 21 { [far_off(0, 0), near_miss(1)] } else { [good(k - 20)] } }
+  })
+}
+
+@test
+fn a_review_replaces_a_false_measurement_that_came_first() {
+  # One good loop closure alone is no sign.
+  assert Guarded.used(misled(23)) == [False, True, False]
+  assert !Guarded.needs_review(misled(23))
+  map = misled(27)
+  assert Guarded.used(map) == [False, True, False, False, False, False, False]
+  assert Guarded.needs_review(map)
+  better = Guarded.reviewed(map)
+  assert Guarded.used(better) == [False, False, True, True, True, True, True]
+  assert Guarded.cost(better) < Guarded.cost(map)
+  assert !Guarded.needs_review(better)
+  # The graph goes on as one that never knew the false ones.
+  closed = |k: Int| if k < 22 { [] } else { [good(k - 20)] }
+  last = walked(better, 27, 32, closed)
+  assert Guarded.used(last) == [False, False].append(List.range(0, 10).map(|_| True))
+  assert difference(estimate(last), estimate(walked(nothing(), 0, 32, closed))) < 0.01
+}
+
+# Several suspects of one kind, at one place.
+fn seen(off: Se2[Float], information: Float) -> Suspect[Variables[Se2[Float]]] {
+  Suspect(factor: between(1, 21, off, information), limit: Robust.limit_9999(3))
+}
+
+# After a lap, `count` false closures that agree with each other are in use.
+fn fooled(count: Int, information: Float) -> Guarded[Variables[Se2[Float]]] {
+  false_ones = List.range(0, count).map(|_| seen(beside(1), information))
+  updated(walked(nothing(), 0, 21, |_| []), 21, false_ones)
+}
+
+@test
+fn a_false_measurement_in_use_does_not_hide_that_others_agree() {
+  # The robot stands still and sees the same place again. The more precise these measurements are,
+  # the more the good ones cost next to the false one: about 40 and 400 limits here.
+  [400.0, 4000.0].each(|information| {
+    start = fooled(1, information)
+    assert Guarded.used(start) == [True]
+    map = updated(start, 22, List.range(0, 3).map(|_| seen(Se2.identity(), information)))
+    assert Guarded.used(map) == [True, False, False, False]
+    assert Guarded.needs_review(map)
+    assert Guarded.used(Guarded.reviewed(map)) == [False, True, True, True]
+  })
+}
+
+@test
+fn both_of_two_that_agree_count_in_a_review() {
+  # By the odometry alone, the false one is more likely than the good one.
+  false_one = seen(Se2.from_xy_angle(-0.05, 0.0, 0.0), 1.0e5)
+  good_one = seen(Se2.from_xy_angle(0.4, 0.0, 0.0), 1.0e5)
+  map = updated(walked(nothing(), 0, 21, |_| []), 21, [false_one, good_one, good_one])
+  assert Guarded.used(map) == [True, False, False]
+  assert Guarded.used(Guarded.reviewed(map)) == [False, True, True]
+}
+
+# A map of the first pose alone, which is known as well as `information` says.
+fn begun(information: Mat3[Float]) -> Guarded[Variables[Se2[Float]]] {
+  first = Planar.prior(|s| s, pose(0), Se2.identity(), information)
+  Guarded.update(nothing(), |s| Variables.added(s, [Se2.identity()]), [first], []) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+@test
+fn a_weak_prior_does_not_change_what_a_review_finds() {
+  # The first pose is known to 0.1 m, and to 30 m. The closures are measured to 1 mm.
+  [100.0, 1.0e-3].each(|information| {
+    start = begun(Mat3.identity().scale(information))
+    suspects = [beside(1), Se2.identity(), Se2.identity()].map(|off| seen(off, 1.0e6))
+    map = updated(walked(start, 1, 21, |_| []), 21, suspects)
+    assert Guarded.used(map) == [True, False, False]
+    assert Guarded.needs_review(map)
+    assert Guarded.used(Guarded.reviewed(map)) == [False, True, True]
+  })
+}
+
+# Some false loop closures that agree with each other, and then good ones up to pose 35. Each sign is
+# followed by a review.
+fn misled_by(count: Int) -> Guarded[Variables[Se2[Float]]] {
+  List.range(0, 36).fold(nothing(), |m, k| {
+    suspects = if k < 21 {
+      []
+    } else {
+      [if k < 21 + count { near_miss(k - 20) } else { good(k - 20) }]
+    }
+    next = updated(m, k, suspects)
+    if Guarded.needs_review(next) { Guarded.reviewed(next) } else { next }
+  })
+}
+
+@test
+fn good_measurements_win_over_false_ones_that_agree_with_each_other() {
+  assert Guarded.used(misled_by(2)) == List.range(0, 15).map(|n| n >= 2)
+  # After three of them, the graph bends far enough for the later good ones, and there is no sign.
+  map = misled_by(3)
+  assert Guarded.used(map).take(6) == [True, True, True, False, False, False]
+  assert !Guarded.needs_review(map)
+  better = Guarded.reviewed(map)
+  assert Guarded.used(better) == List.range(0, 15).map(|n| n >= 3)
+  assert Guarded.cost(better) < Guarded.cost(map)
+}
+
+@test
+fn reviews_without_a_sign_do_not_make_the_next_sign_later() {
+  start = walked(nothing(), 0, 21, |_| [])
+  asked = List.range(0, 6).fold(start, |m, _| Guarded.reviewed(m))
+  map = walked(asked, 21, 24, |k| [if k == 21 { near_miss(1) } else { good(k - 20) }])
+  assert Guarded.used(map) == [True, False, False]
+  assert Guarded.needs_review(map)
+}
+
+@test
+fn after_a_review_the_sum_decides_what_else_comes_in() {
+  known = |place: Float, angle: Float| Mat3.diagonal(Vec3(x: place, y: place, z: angle))
+  at = |k: Int, x: Float, y: Float, information: Mat3[Float]| {
+    Planar.prior(|s: Variables[Se2[Float]]| s, pose(k), Se2.from_xy_angle(x, y, 0.0), information)
+  }
+  way = |k: Int, x: Float, information: Mat3[Float]| {
+    z = Se2.from_xy_angle(x, 0.0, 0.0)
+    Planar.between(|s: Variables[Se2[Float]]| s, pose(k), pose(k + 1), z, information)
+  }
+  # 1 m to pose 1, and then twice 10 m. Little is known of the angles at the poses 1 and 2.
+  trusted = [
+    at(0, 0.0, 0.0, known(1.0e4, 1.0e4)),
+    way(0, 1.0, known(100.0, 1.0)),
+    way(1, 10.0, known(1.0e4, 1.0)),
+    way(2, 10.0, known(1.0e4, 1.0e4)),
+  ]
+  suspects = [
+    # This is false, and it says that the angle at pose 1 is 0.
+    at(1, 1.2, 0.0, known(1.0e6, 1.0e4)),
+    # This is right, but hopeless next to the false one, and not compared with the other right ones.
+    at(1, 1.0, 0.0, known(1.0e6, 0.01)),
+    at(1, 30.0, 0.0, known(1.0e4, 0.01)),
+    at(1, 0.0, 30.0, known(1.0e4, 0.01)),
+    # This is false, too: 10 m to the side, it is too far for the two ways. But for small angles, a
+    # turn to the left and one to the right only shift the last pose.
+    at(3, 21.0, 10.0, known(1.0e4, 1.0e4)),
+    at(1, 1.0, 0.0, known(1.0e4, 0.01)),
+    at(1, 1.0, 0.0, known(1.0e4, 0.01)),
+  ].map(|factor| Suspect(factor:, limit: Robust.limit_9999(3)))
+  poses = [0.0, 1.0, 11.0, 21.0].map(|x| Se2.from_xy_angle(x, 0.0, 0.0))
+  map = Guarded.update(nothing(), |s| Variables.added(s, poses), trusted, suspects) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+  assert Guarded.used(map) == [True, False, False, False, False, False, False]
+  assert Guarded.needs_review(map)
+  better = Guarded.reviewed(map)
+  assert Guarded.used(better) == [False, True, False, False, False, True, True]
+}
+
+# Known to 10 km and to half a turn: programs that take their place from a GPS begin like this.
+fn unknown_place() -> Guarded[Variables[Se2[Float]]] {
+  begun(diagonal(1.0e-8, 1.0e-8, 0.1))
+}
+
+@test
+fn two_that_do_not_agree_are_no_sign_in_an_unknown_place_either() {
+  lap = walked(unknown_place(), 1, 21, |_| [])
+  map = updated(lap, 21, [0.0, 7.0].map(|x| seen(Se2.from_xy_angle(x, 20.0, 2.0), 4000.0)))
+  assert Guarded.used(map) == [False, False]
+  assert !Guarded.needs_review(map)
+}
+
+@test
+fn very_precise_suspects_do_not_open_the_graph() {
+  # Next to a step that is measured to 1 mm, what is known of the first pose counts as rounding. So
+  # each of the two is turned away, and a review that takes both has no answer. With only two poses,
+  # this holds in whatever order they are eliminated.
+  precise = Suspect(factor: between(0, 1, step(0), 1.0e6), limit: Robust.limit_9999(3))
+  assert Guarded.used(updated(unknown_place(), 1, [precise])) == [False]
+  map = updated(unknown_place(), 1, [precise, precise])
+  assert Guarded.used(map) == [False, False]
+  assert estimate(map).to_list().length() == 2
+  assert Guarded.needs_review(map)
+  # The second review has only one start.
+  same = Guarded.reviewed(map)
+  [same, Guarded.reviewed(same)].each(|m| {
+    assert Guarded.used(m) == [False, False]
+    assert estimate(m) == estimate(map)
+    assert !Guarded.needs_review(m)
+  })
+}
+
+@test
+fn an_answer_that_fails_does_not_hide_the_other_one() {
+  # The two precise ones agree at a place that is far off. From there the graph is open, and from the
+  # trusted factors alone the two good ones win.
+  start = updated(walked(unknown_place(), 1, 21, |_| []), 21, [seen(beside(1), 400.0)])
+  good_one = seen(Se2.identity(), 400.0)
+  precise = seen(Se2.from_xy_angle(-30.0, 20.0, 2.0), 1.0e5)
+  map = updated(start, 22, [good_one, good_one, precise, precise])
+  assert Guarded.used(map) == [True, False, False, False, False]
+  assert Guarded.used(Guarded.reviewed(map)) == [False, True, True, False, False]
+}
+
+@test
+fn a_review_without_a_sign_does_not_rely_on_what_is_in_use() {
+  # One against one. The false one fits the odometry a little less.
+  map = walked(
+    nothing(),
+    0,
+    24,
+    |k| k match {
+      21 -> [near_miss(1)]
+      22 -> [good(2)]
+      _  -> []
+    },
+  )
+  assert Guarded.used(map) == [True, False]
+  assert !Guarded.needs_review(map)
+  better = Guarded.reviewed(map)
+  assert Guarded.used(better) == [False, True]
+  assert Guarded.cost(better) < Guarded.cost(map)
+}
+
+@test
+fn after_a_review_that_changes_little_the_next_one_waits() {
+  # The same false place is found again and again, but good ones speak against it.
+  start = walked(
+    nothing(),
+    0,
+    25,
+    |k| if k < 20 { [] } else { if k < 24 { [good(k - 20)] } else { [] } },
+  )
+  asked = updated(start, 25, [near_miss(5), near_miss(5)])
+  assert Guarded.used(asked) == [True, True, True, True, False, False]
+  assert Guarded.needs_review(asked)
+  same = Guarded.reviewed(asked)
+  assert Guarded.used(same) == Guarded.used(asked)
+  assert difference(estimate(same), estimate(asked)) < 0.001
+  assert !Guarded.needs_review(same)
+  again = updated(same, 26, [near_miss(5)])
+  assert !Guarded.needs_review(again)
+  assert Guarded.needs_review(updated(again, 27, [near_miss(5)]))
+}
+
+@test
+fn after_a_review_that_won_much_the_next_sign_counts_at_once() {
+  far = [0, 3, 6].map(|n| far_off(1, n))
+  start = updated(walked(nothing(), 0, 21, |_| []), 21, far.append([seen(beside(1), 400.0)]))
+  assert Guarded.used(start) == [False, False, False, True]
+  better = Guarded.reviewed(
+    updated(start, 22, List.range(0, 8).map(|_| seen(Se2.identity(), 400.0))),
+  )
+  assert Guarded.used(better) == List.range(0, 12).map(|n| n >= 4)
+  assert !Guarded.needs_review(better)
+  # It agrees with the last one that the review left out.
+  assert Guarded.needs_review(updated(better, 23, [seen(beside(1), 400.0)]))
+}
+
+@test
+fn a_review_that_won_a_little_doubles_the_wait_too() {
+  # Five good ones against three false ones: the review wins two limits.
+  good_ones = List.range(0, 5).map(|_| seen(Se2.identity(), 4000.0))
+  better = Guarded.reviewed(updated(fooled(3, 4000.0), 22, good_ones))
+  assert Guarded.used(better) == List.range(0, 8).map(|n| n >= 3)
+  false_one = seen(beside(1), 4000.0)
+  again = updated(better, 23, [false_one])
+  assert !Guarded.needs_review(again)
+  assert Guarded.needs_review(updated(again, 24, [false_one]))
+}
+
+@test
+fn the_wait_doubles_each_time() {
+  # Twelve false ones are in use, and the good ones come one at a time.
+  good_one = seen(Se2.identity(), 4000.0)
+  (_, reviews) = List.range(1, 17).fold((fooled(12, 4000.0), []), |(m, found), n| {
+    next = updated(m, 21 + n, [good_one])
+    if Guarded.needs_review(next) {
+      (Guarded.reviewed(next), [n, ..found])
+    } else {
+      (next, found)
+    }
+  })
+  assert reviews.reverse() == [2, 4, 8, 16]
+}
+
+@test
+fn a_review_that_won_much_ends_the_waiting() {
+  good_ones = |count: Int| List.range(0, count).map(|_| seen(Se2.identity(), 4000.0))
+  # Three false ones against two good ones: the first review changes nothing, and it takes two signs
+  # for the next one.
+  first = Guarded.reviewed(updated(fooled(3, 4000.0), 22, good_ones(2)))
+  assert Guarded.used(first) == [True, True, True, False, False]
+  assert !Guarded.needs_review(updated(first, 23, good_ones(1)))
+  # That one wins much more than 5 limits.
+  better = Guarded.reviewed(updated(first, 23, good_ones(10)))
+  assert Guarded.used(better) == List.range(0, 15).map(|n| n >= 3)
+  assert Guarded.needs_review(updated(better, 24, [seen(beside(1), 4000.0)]))
+}
+
+@test
+fn what_the_second_chance_wins_counts_for_the_wait() {
+  # Next to the false one, all good ones are hopeless, and only the last two are seen to agree. The
+  # other six come in after the answer of the review, which wins one limit without them.
+  far = [0, 3, 6].map(|n| far_off(1, n))
+  good_one = seen(Se2.identity(), 4000.0)
+  suspects = List.range(0, 6).flat_map(|_| [good_one, ..far]).append([good_one, good_one])
+  better = Guarded.reviewed(updated(fooled(1, 4000.0), 22, suspects))
+  assert Guarded.used(better).filter(|u| u).length() == 8
+  false_one = seen(beside(1), 4000.0)
+  assert Guarded.needs_review(updated(better, 23, [false_one, false_one]))
+}
+
+# Three false ones that agree with each other come before two good ones. That the two are false costs
+# less.
+fn three_against_two(k: Int) -> List[Suspect[Variables[Se2[Float]]]] {
+  if k < 21 { [] } else { if k < 24 { [near_miss(k - 20)] } else { [good(k - 20)] } }
+}
+
+@test
+fn a_worse_answer_of_a_review_is_not_taken() {
+  map = walked(nothing(), 0, 26, three_against_two)
+  expected = [True, True, True, False, False]
+  assert Guarded.used(map) == expected
+  assert Guarded.needs_review(map)
+  same = Guarded.reviewed(map)
+  assert Guarded.used(same) == expected
+  assert difference(estimate(same), estimate(map)) < 0.001
+}
+
+@test
+fn a_review_asks_again_although_its_answer_is_worse() {
+  # The first one has a strict limit. By the odometry it is hopeless, and it fits once the others have
+  # closed the lap. The three far ones hide it from the two good ones.
+  strict = Suspect(factor: near_miss(1).factor, limit: 0.01)
+  far = [0, 3, 6].map(|n| far_off(1, n))
+  start = updated(walked(nothing(), 0, 21, |_| []), 21, [strict, near_miss(1), ..far])
+  map = walked(start, 22, 26, three_against_two)
+  others = [True, False, False, False, True, True, False, False]
+  assert Guarded.used(map) == [False, ..others]
+  assert Guarded.needs_review(map)
+  assert Guarded.used(Guarded.reviewed(map)) == [True, ..others]
+}
+
+@test
+fn each_suspect_has_its_own_limit() {
+  strict = Suspect(factor: good(2).factor, limit: 1.0e-9)
+  map = updated(walked(nothing(), 0, 22, |_| []), 22, [strict, good(2)])
+  assert Guarded.used(map) == [False, True]
+  left = Guarded.cost(map) - Incremental.cost(Guarded.graph(map))
+  assert Float.abs(left - 1.0e-9) < 1.0e-12
+}
+
+@test
+fn a_hopeless_suspect_that_agrees_with_none_comes_in_after_a_review() {
+  # The first good one is not compared with the other two: three far ones came between them.
+  far = [0, 3, 6].map(|n| far_off(1, n))
+  good_one = seen(Se2.identity(), 4000.0)
+  map = updated(fooled(1, 4000.0), 22, [good_one, ..far].append([good_one, good_one]))
+  assert Guarded.used(map) == [True, False, False, False, False, False, False]
+  assert Guarded.used(Guarded.reviewed(map)) == [False, True, False, False, False, True, True]
+}
+
+@test
+fn two_far_ones_in_between_do_not_hide_that_others_agree() {
+  first = seen(Se2.identity(), 400.0)
+  map = updated(fooled(1, 400.0), 22, [first, far_off(1, 0), far_off(1, 3), first])
+  assert Guarded.used(map) == [True, False, False, False, False]
+  assert Guarded.needs_review(map)
+}
+
+@test
+fn a_rough_one_and_a_precise_one_agree_in_either_order() {
+  rough = seen(Se2.from_xy_angle(0.2, 0.0, 0.0), 100.0)
+  precise = seen(Se2.identity(), 10000.0)
+  [[rough, precise], [precise, rough]].each(|both| {
+    map = updated(fooled(1, 400.0), 22, both)
+    assert Guarded.used(map) == [True, False, False]
+    assert Guarded.needs_review(map)
+  })
+}
+
+@test
+fn a_review_that_waited_looks_at_all_that_agree() {
+  # The sign is there after two good ones, but the robot has no time before the twentieth.
+  good_ones = List.range(0, 20).map(|_| seen(Se2.identity(), 4000.0))
+  map = updated(fooled(3, 4000.0), 22, good_ones)
+  assert Guarded.used(map) == List.range(0, 23).map(|n| n < 3)
+  assert Guarded.needs_review(map)
+  assert Guarded.used(Guarded.reviewed(map)) == List.range(0, 23).map(|n| n >= 3)
+}
+
+@test
+fn a_review_keeps_the_turns_that_the_odometry_lost() {
+  # The gyro drifts by 0.03 rad a step: over six laps, more than half a turn. Loop closures to the
+  # lap before tie the map together. Then the first lap is seen again, and the first time at a wrong
+  # place. A review that starts from the trusted factors alone cannot find back.
+  drifted = |k: Int| step(k).compose(Se2.from_xy_angle(0.0, 0.0, 0.03))
+  closure = |i: Int, j: Int, off: Se2[Float], information: Float| {
+    Suspect(factor: between(i, j, off, information), limit: Robust.limit_9999(3))
+  }
+  suspects = |k: Int| if k > 121 {
+    way = List.range(1, k - 120).fold(Se2.identity(), |p, i| p.compose(step(i)))
+    [closure(1, k, way, 10000.0)]
+  } else if k == 121 {
+    [closure(1, k, Se2.from_xy_angle(0.8, 0.8, 0.16), 10000.0)]
+  } else if k >= 20 && k % 7 == 0 {
+    [closure(k - 20, k, Se2.identity(), 100.0)]
+  } else {
+    []
+  }
+  map = List.range(1, 127).fold(updated(nothing(), 0, []), |m, k| {
+    last = pose(k - 1)
+    next = Incremental.estimate_of(Guarded.graph(m), [last]).at(last).compose(drifted(k - 1))
+    moved = between(k - 1, k, drifted(k - 1), 100.0)
+    Guarded.update(m, |s| Variables.added(s, [next]), [moved], suspects(k)) escape {
+      Open(key:) -> panic("#{key} is open")
+    }
+  })
+  assert Guarded.used(map).drop(15) == [True, False, False, False, False, False]
+  assert Guarded.used(Guarded.reviewed(map)).drop(15) == [False, True, True, True, True, True]
+}
+
+# Three false ones that agree with each other come before good ones.
+fn three_and_then_good_ones(k: Int) -> List[Suspect[Variables[Se2[Float]]]] {
+  (wrong, right) = (Se2.from_xy_angle(1.5, 1.0, -0.3), Se2.from_xy_angle(-1.0, 0.5, 0.1))
+  if k < 21 { [] } else { [loop_at(k - 20, shifted(k - 20, if k < 24 { wrong } else { right }))] }
+}
+
+@test
+fn a_review_starts_from_the_two_that_agree() {
+  # From the trusted factors alone, a review finds one false and two good ones, and one more false one
+  # comes in after that. This is worse than the three that are in use. How well the first pose is
+  # known does not matter.
+  [updated(nothing(), 0, []), unknown_place()].each(|start| {
+    map = walked(start, 1, 28, three_and_then_good_ones)
+    assert Guarded.used(map) == List.range(0, 7).map(|n| n < 3)
+    assert Guarded.used(Guarded.reviewed(map)) == List.range(0, 7).map(|n| n >= 3)
+  })
+}
+
+@test
+fn a_review_at_the_end_starts_from_the_two_that_agree_too() {
+  # The first review changes nothing, and one more good one is not enough for the next sign. From the
+  # trusted factors alone, a review finds the three false ones again.
+  same = Guarded.reviewed(walked(nothing(), 0, 26, three_and_then_good_ones))
+  assert Guarded.used(same) == [True, True, True, False, False]
+  map = walked(same, 26, 27, three_and_then_good_ones)
+  assert !Guarded.needs_review(map)
+  assert Guarded.used(Guarded.reviewed(map)) == [False, False, False, True, True, True]
+}
+
+@test
+fn a_review_compares_its_answers_after_the_second_chance() {
+  # The last two agree at a wrong place. From them, the review finds these two. From the trusted
+  # factors alone, it finds only the rough good one, which is worse. But then the three precise ones
+  # come in, which were hopeless next to the false one that is in use.
+  far = [0, 3, 6].map(|n| far_off(1, n))
+  rough = seen(Se2.identity(), 16.0)
+  precise = seen(Se2.identity(), 4000.0)
+  wrong = seen(shifted(1, Se2.from_xy_angle(-4.0, 1.0, -0.5)), 400.0)
+  good_ones = [rough, precise, precise, precise].flat_map(|s| [s, ..far])
+  map = updated(fooled(1, 4000.0), 22, good_ones.append([wrong, wrong]))
+  assert Guarded.used(map) == List.range(0, 19).map(|n| n == 0)
+  assert Guarded.needs_review(map)
+  assert Guarded.used(Guarded.reviewed(map)) == List.range(0, 19).map(|n| n < 16 && n % 4 == 1)
+}
+
+@test
+fn the_limits_of_what_is_left_out_count() {
+  # The two false ones fit the odometry. With them, the factors in use cost 0.03, but three limits are
+  # lost. With the three good ones, 2 m off, they cost 4.2, and two limits are lost.
+  (wrong, right) = (Se2.from_xy_angle(0.5, -0.4, 0.15), Se2.from_xy_angle(-2.0, 0.2, 0.0))
+  map = walked(
+    nothing(),
+    0,
+    26,
+    |k| if k < 21 {
+      []
+    } else {
+      [loop_at(k - 20, shifted(k - 20, if k < 23 { wrong } else { right }))]
+    },
+  )
+  assert Guarded.used(map) == [True, True, False, False, False]
+  assert Guarded.used(Guarded.reviewed(map)) == [False, False, True, True, True]
+}
+
+@test
+fn a_failed_update_leaves_the_map_as_it_was() {
+  map = walked(nothing(), 0, 22, |k| if k < 20 { [] } else { [good(k - 20)] })
+  found = |k: Key| Some(k)
+  # A suspect does not determine a pose, even a good one.
+  key = {
+    Guarded.update(map, |s| Variables.added(s, [Se2.identity()]), [], [good(2)])
+    None
+  } escape {
+    Open(key:) -> found(key)
+  }
+  assert key == Some(pose(22))
+  assert Guarded.used(updated(map, 22, [good(2)])) == [True, True, True]
+}
+
+fn diagonal(x: Float, y: Float, angle: Float) -> Mat3[Float] {
+  Mat3(m00: x, m01: 0.0, m02: 0.0, m10: 0.0, m11: y, m12: 0.0, m20: 0.0, m21: 0.0, m22: angle)
+}
+
+@test
+fn the_graph_settles_before_the_guard_looks() {
+  # The place of a pose is known to 0.1 m along x, and to 1 m along y. A suspect that is 1 m off
+  # along x costs 1 / (0.01 + 0.01) = 50. In the direction of the first value, it would be 52.
+  ahead = |x: Float| Se2.from_xy_angle(x, 0.0, 0.0)
+  known = Planar.prior(|s| s, pose(0), ahead(0.0), diagonal(100.0, 1.0, 10.0))
+  off = Planar.prior(|s| s, pose(0), ahead(1.0), diagonal(100.0, 1.0, 1.0))
+  map = Guarded.update(
+    nothing(),
+    |s| Variables.added(s, [Se2.from_xy_angle(0.0, 0.0, 1.0)]),
+    [known],
+    [Suspect(factor: off, limit: Robust.limit_9999(3))],
+  ) escape { Open(key:) -> panic("#{key} is open") }
+  assert Guarded.used(map) == [False]
+  assert Float.abs(Incremental.increase(Guarded.graph(map), [off]) - 50.0) < 0.1
+}
+
+# Adds poses, factors and suspects at once.
+fn joined(
+  map: Guarded[Variables[Se2[Float]]],
+  poses: List[Se2[Float]],
+  trusted: List[Factor[Variables[Se2[Float]]]],
+  suspects: List[Suspect[Variables[Se2[Float]]]],
+) -> Guarded[Variables[Se2[Float]]] {
+  Guarded.update(map, |s| Variables.added(s, poses), trusted, suspects) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+# A lap of 20 steps of 1 m, whose heading is measured with the information `sharp` in each step.
+fn lap(
+  sharp: Float,
+  suspects: List[Suspect[Variables[Se2[Float]]]],
+) -> Guarded[Variables[Se2[Float]]] {
+  one = Se2.from_xy_angle(1.0, 0.0, 0.3141592653589793)
+  start = List.range(0, 21).map(|k| List.range(0, k).fold(Se2.identity(), |p, _| p.compose(one)))
+  first = Planar.prior(|s| s, pose(0), Se2.identity(), diagonal(100.0, 100.0, 1000.0))
+  steps = List.range(0, 20).map(
+    |k| Planar.between(|s| s, pose(k), pose(k + 1), one, diagonal(100.0, 100.0, sharp)),
+  )
+  joined(nothing(), start, [first, ..steps], suspects)
+}
+
+@test
+fn a_review_forgets_how_the_false_one_bent_the_map() {
+  # After the lap, the heading is known to 1 rad. The false closure is 2.5 rad off, and the good ones
+  # 0.8 rad to the other side. On the way from the one to the others, the lap must not wind up.
+  closure = |angle: Float| Suspect(
+    factor: between(0, 20, Se2.from_xy_angle(0.0, 0.0, angle), 400.0),
+    limit: Robust.limit_9999(3),
+  )
+  good_ones = [closure(-0.8), closure(-0.8), closure(-0.8)]
+  map = joined(lap(20.0, [closure(2.5)]), [], [], good_ones)
+  assert Guarded.used(map) == [True, False, False, False]
+  better = Guarded.reviewed(map)
+  assert Guarded.used(better) == [False, True, True, True]
+  assert difference(estimate(better), estimate(lap(20.0, good_ones))) < 0.01
+}
+
+@test
+fn the_guard_looks_again_after_the_graph_has_settled() {
+  # The robot comes back to its start, which turns the lap. With this comes a place that is not there.
+  driven = Se2.from_xy_angle(1.0, 0.0, 0.2341592653589793)
+  way = |count: Int| List.range(0, count).fold(Se2.identity(), |p, _| p.compose(driven))
+  off = Se2.from_xy_angle(1.0, 0.0, 0.5)
+  suspects = [(0, way(20)), (7, way(13).compose(off))].map(
+    |(i, z)| Suspect(factor: between(i, 20, z, 400.0), limit: Robust.limit_9999(3)),
+  )
+  assert Guarded.used(lap(55.0, suspects)) == [True, False]
+  # The same when the way back to the start is trusted.
+  map = joined(lap(55.0, []), [], [between(0, 20, way(20), 400.0)], suspects.drop(1))
+  assert Guarded.used(map) == [False]
+}
+
+# As a sensor may give it when something went wrong.
+fn nan() -> Float {
+  0.0 / 0.0
+}
+
+@test
+fn a_suspect_without_a_sensible_cost_is_left_out() {
+  map = walked(nothing(), 0, 22, |k| if k < 20 { [] } else { [good(k - 20)] })
+  # With the last two, the costs do not fit into a `Float`.
+  broken = [nan(), 1.0e8, 1.0e9, 1.0e10, 1.0e12, 1.0e16, 1.0e160, 1.0e300].map(
+    |x| loop_at(1, Se2.from_xy_angle(-x, 0.3 * x, 1.0)),
+  )
+  assert broken.all(|b| Incremental.increase(Guarded.graph(map), [b.factor]) == 1.0 / 0.0)
+  with_broken = updated(map, 22, broken.append([good(2)]))
+  clean = updated(map, 22, [good(2)])
+  expected = [True, True].append(broken.map(|_| False)).append([True])
+  assert Guarded.used(with_broken) == expected
+  assert estimate(with_broken) == estimate(clean)
+  assert !Guarded.needs_review(with_broken)
+  assert Guarded.used(Guarded.reviewed(with_broken)) == expected
+}
+
+@test
+fn there_can_be_many_suspects() {
+  # Enough of them that a function that calls itself for each one runs out of stack.
+  count = 12000
+  far = Suspect(
+    factor: Planar.prior(|s| s, pose(0), Se2.from_xy_angle(100.0, 0.0, 0.0), Mat3.identity()),
+    limit: 1.0,
+  )
+  map = updated(nothing(), 0, List.range(0, count).map(|_| far))
+  assert Guarded.used(map).length() == count
+  assert !Guarded.used(map).any(|u| u)
+}

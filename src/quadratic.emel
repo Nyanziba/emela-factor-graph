@@ -1,0 +1,104 @@
+# The cost of a factor as a quadratic function of the changes of its variables.
+#
+# This is all that the search for the best state knows of a factor. It is made of blocks of 3 by 3,
+# called tiles, as `Sparse.Element` is, and a variable whose dimension is not a multiple of three is
+# filled up to one.
+
+import Linalg.Mat3.{Mat3}
+import Linalg.Matrix
+import Linalg.Matrix.{Matrix}
+import Linalg.Vec3.{Vec3}
+import Linalg.Vector.{Vector}
+import Sparse.Element.{Element, tiles_for}
+
+## `cost + 2 * transpose(g) * d + transpose(d) * H * d` for a change `d` of the variables.
+##
+## `d` holds the changes of the variables in the order of the keys, and each is filled up with
+## zeros to a multiple of three numbers. `tiles` is the lower triangle of `H` in blocks of 3 by 3,
+## row after row: `H00, H10, H11, H20, ..`. `vectors` is `g`. For the numbers that were filled up,
+## `H` is the identity and `g` is 0.
+pub type Quadratic(tiles: List[Mat3[Float]], vectors: List[Vec3[Float]], cost: Float)
+  derive Eq, Show
+
+## What the function adds to the linear system whose solution is its least point.
+pub fn element(q: Quadratic) -> Element {
+  Element(tiles: q.tiles, vectors: q.vectors)
+}
+
+## The cost of the residual `r + sum(J * d)`, where `d` is the change of the variable of `J`.
+pub fn from_jacobians(
+  residual: Vector[Float],
+  information: Matrix[Float],
+  jacobians: List[Matrix[Float]],
+) -> Quadratic {
+  weighted = information.mul_vec(residual)
+  parts = jacobians.map(|j| {
+    turned = j.transpose()
+    (j, turned.mul(information), turned.mul_vec(weighted))
+  })
+  Quadratic(
+    tiles: tile_rows(parts, []),
+    vectors: parts.flat_map(|(_, _, g)| vectors_of(g)),
+    cost: residual.dot(weighted),
+  )
+}
+
+## The function times `weight`. The diagonal of the numbers that were filled up is scaled too, which
+## changes no solution.
+pub fn scaled(q: Quadratic, weight: Float) -> Quadratic {
+  Quadratic(
+    tiles: q.tiles.map(|t| t.scale(weight)),
+    vectors: q.vectors.map(|v| v.scale(weight)),
+    cost: q.cost * weight,
+  )
+}
+
+# `above` holds the Jacobians of the variables before the first of `parts`, the last one first.
+fn tile_rows(
+  parts: List[(Matrix[Float], Matrix[Float], Vector[Float])],
+  above: List[Matrix[Float]],
+) -> List[Mat3[Float]] {
+  parts match {
+    [] -> []
+    [(j, weighted, _), ..rest] -> {
+      before = above.reverse().map(|k| weighted.mul(k))
+      own = weighted.mul(j)
+      (n, _) = own.size()
+      List.range(0, tiles_for(n)).flat_map(|row| {
+        List.append(
+          before.flat_map(|block| {
+            (_, m) = block.size()
+            List.range(0, tiles_for(m)).map(|column| tile(block, row, column, 0.0))
+          }),
+          List.range(0, row + 1).map(|column| tile(own, row, column, 1.0)),
+        )
+      }).append(tile_rows(rest, [j, ..above]))
+    }
+  }
+}
+
+# The block of 3 by 3 at `row` and `column`, counted in blocks. Outside the matrix, the elements of
+# its diagonal are `filler` and the others are 0.
+fn tile(m: Matrix[Float], row: Int, column: Int, filler: Float) -> Mat3[Float] {
+  element = |i: Int, j: Int| m.get(3 * row + i, 3 * column + j) match {
+    Some(x) -> x
+    None    -> if row == column && i == j { filler } else { 0.0 }
+  }
+  Mat3(
+    m00: element(0, 0),
+    m01: element(0, 1),
+    m02: element(0, 2),
+    m10: element(1, 0),
+    m11: element(1, 1),
+    m12: element(1, 2),
+    m20: element(2, 0),
+    m21: element(2, 1),
+    m22: element(2, 2),
+  )
+}
+
+fn vectors_of(v: Vector[Float]) -> List[Vec3[Float]] {
+  List.range(0, tiles_for(v.size())).map(
+    |i| Vec3(x: v.get(3 * i).or(0.0), y: v.get(3 * i + 1).or(0.0), z: v.get(3 * i + 2).or(0.0)),
+  )
+}

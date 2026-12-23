@@ -1,0 +1,298 @@
+# A factor graph that grows, and leaves out false measurements on the way.
+#
+# ```emela
+# import FactorGraph.Guarded
+# import FactorGraph.Gnc.{Suspect}
+# import FactorGraph.Incremental
+# import FactorGraph.Incremental.{DEFAULT_LIMITS}
+# import FactorGraph.Robust
+#
+# map = Guarded.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+# # Each time the robot has moved. The odometry is never false, but a loop closure may be.
+# suspects = loops.map(|f| Suspect(factor: f, limit: Robust.limit_9999(3)))
+# map1 = Guarded.update(map, |poses| Variables.added(poses, [guess]), odometry, suspects)
+# # Now, or when there is time for it.
+# map2 = if Guarded.needs_review(map1) { Guarded.reviewed(map1) } else { map1 }
+# # And once at the end, also without a sign.
+# last = Guarded.reviewed(map2)
+# ```
+#
+# What is looked for is the same as in `Gnc`: the least sum of the costs of the factors that are
+# used, and of the limits of those that are not. There are two steps.
+#
+# The guard asks of each suspect how much the least sum of costs would grow with it. Over its limit,
+# it stays outside. So most false measurements never touch the graph. To turn one away costs about as
+# much as two updates of `Incremental`.
+#
+# But the first of two measurements that exclude each other wins. When that is the false one, the
+# good ones that follow are turned away. They agree with each other, though: if one of them is taken
+# as certain, the others fit. Measurements that are false by chance do not. So two that agree are the
+# sign for a review. `Gnc` decides again on all suspects that are not hopeless, and its answer is
+# taken if the sum is smaller.
+#
+# A review does not start from the estimate, which the false one has bent. It starts from the
+# solution of the trusted factors alone, and again from that with the two that agree.
+#
+# Like `Gnc`, this does not always find the best state, and it needs limits that are right.
+
+import Factor
+import Factor.{Factor}
+import Gnc
+import Gnc.{Suspect}
+import Incremental
+import Incremental.{Incremental, Limits, Marginal}
+import Optimizer
+import Optimizer.{DEFAULT_OPTIONS, Open}
+import Variables.{State}
+
+## A graph, and the suspects that were left out of it. An update leaves the one that it was given as
+## it was.
+pub opaque type Guarded[S](
+  present: Incremental[S],
+  limits: Limits,
+  trusted: List[Factor[S]],
+  # The number of suspects so far.
+  count: Int,
+  chosen: List[Candidate[S]],
+  # The last one comes first.
+  left_out: List[Candidate[S]],
+  # The suspects that were turned away since the last review and agree with another one, and how many
+  # of them it takes for the next.
+  hints: Int,
+  wait: Int,
+  # The last two of them that agree with each other.
+  pair: List[Suspect[S]],
+)
+
+# `increase` is what the guard found when it last looked, and `supported` whether another one that was
+# turned away agrees.
+type Candidate[S](number: Int, suspect: Suspect[S], increase: Float, supported: Bool)
+
+# A review does not look at a suspect whose increase was more than this many times its limit, unless
+# it is supported. Many false loop closures would make the graph dense.
+const HOPELESS = 100.0
+
+# A suspect that was turned away is compared with this many of those before it.
+const COMPARED = 3
+
+# A suspect that is taken as certain counts as if it had been measured this many times.
+const CERTAIN = 1.0e4
+
+# After a review on a sign that won less than this many limits, the next one waits twice as long.
+const WORTH = 5.0
+
+# So many updates without anything new follow one that moved much, at most. What the guard finds is
+# good only near the solution.
+const SETTLING = 3
+
+## A graph without factors. `limits` are those of `Incremental`.
+pub fn empty[S: State](state: S, limits: Limits) -> Guarded[S] {
+  Guarded(
+    present: Incremental.empty(state, limits),
+    limits:,
+    trusted: [],
+    count: 0,
+    chosen: [],
+    left_out: [],
+    hints: 0,
+    wait: 1,
+    pair: [],
+  )
+}
+
+## Adds variables and factors as `Incremental.update` does, and then those of `suspects` that agree
+## with the graph, one after the other. A suspect with which the graph would be `Open` is left out.
+## `Open` if the trusted factors and the suspects in use do not determine a variable, or if a trusted
+## factor has a number that is not finite.
+pub fn update[S: State](
+  map: Guarded[S],
+  grow: fn(S) -> S fails {} uses {},
+  trusted: List[Factor[S]],
+  suspects: List[Suspect[S]],
+) -> Guarded[S] fails Open {
+  graph = Incremental.settled(Incremental.update(map.present, grow, trusted), SETTLING)
+  admitted(Guarded(present: graph, trusted: trusted.append(map.trusted), ..map), suspects)
+}
+
+## The graph with the factors that are used, for the estimate and the covariances.
+pub fn graph[S](map: Guarded[S]) -> Incremental[S] {
+  map.present
+}
+
+## For each suspect, in the order in which they came, whether it is used now.
+pub fn used[S](map: Guarded[S]) -> List[Bool] {
+  marks(map.count - 1, map.chosen.map(|c| c.number).sort().reverse(), [])
+}
+
+# Whether each number up to `number` is one of `numbers`, which are in decreasing order. `later` is
+# the answer for the numbers after it.
+fn marks(number: Int, numbers: List[Int], later: List[Bool]) -> List[Bool] {
+  if number < 0 {
+    later
+  } else {
+    numbers match {
+      [n, ..rest] where n == number -> marks(number - 1, rest, [True, ..later])
+      _                             -> marks(number - 1, numbers, [False, ..later])
+    }
+  }
+}
+
+## The sum of the costs of the factors that are used, and of the limits of the suspects that are not.
+## This looks at every factor.
+pub fn cost[S: State](map: Guarded[S]) -> Float {
+  map.left_out.fold(Incremental.cost(map.present), |acc, c| acc + c.suspect.limit)
+}
+
+## Whether suspects that were turned away agree with each other, so that a false one may be in use.
+## After reviews that changed little, it takes more of them.
+pub fn needs_review[S](map: Guarded[S]) -> Bool {
+  map.hints >= map.wait
+}
+
+## Decides again which suspects are used. An answer is taken if it has a smaller `cost`. With it or
+## without it, each suspect that is left out gets another chance, as many a good one was hopeless next
+## to a false one.
+##
+## This is for when `needs_review`. It is also worth its time once at the end, as a false suspect can
+## be in use without a sign. It takes much longer than an update, as it solves the whole graph many
+## times.
+##
+## There is no answer if the graph is `Open` on the way to it, which can happen although every update
+## worked. Then a false suspect can stay in use, and `needs_review` is false all the same. One cause is
+## a prior that is weaker than the other factors by many orders. A strong one avoids that. The other is
+## a long way, as a review starts from the trusted factors alone. If these are a nearly straight chain
+## of about 26,000 poses or more, it can happen with a strong prior too.
+pub fn reviewed[S: State](map: Guarded[S]) -> Guarded[S] {
+  (hopeless, others) = map.left_out.partition(|c| is_hopeless(c) && !c.supported)
+  candidates = others.append(map.chosen)
+  # The solution of the trusted factors alone knows of no false suspect. But after a long way, the
+  # odometry may be wrong by more than half a turn, and this start with it. With the two that agree,
+  # the solution stays near the estimate. The false one has bent that, but the closures before it have
+  # kept count of the turns.
+  starts = if map.pair.is_empty() { [[]] } else { [map.pair.map(|s| s.factor), []] }
+  answers = starts.filter_map(
+    |agreed| Some(retried(answer(map, agreed, candidates, hopeless))) escape {
+      Open(key: _) -> None
+    },
+  )
+  better = answers.fold(map, |acc, next| if cost(next) < cost(acc) { next } else { acc })
+  best = if cost(better) < cost(map) { better } else { retried(map) }
+  won = cost(map) - cost(best)
+  limit = candidates.fold(0.0, |acc, c| Float.max(acc, c.suspect.limit))
+  wait = if won > WORTH * limit {
+    1
+  } else {
+    if needs_review(map) { Int.min(2 * map.wait, 4096) } else { map.wait }
+  }
+  Guarded(hints: 0, pair: [], wait:, ..best)
+}
+
+# What `Gnc` decides on `candidates`, starting from the solution of the trusted factors and `agreed`.
+fn answer[S: State](
+  map: Guarded[S],
+  agreed: List[Factor[S]],
+  candidates: List[Candidate[S]],
+  hopeless: List[Candidate[S]],
+) -> Guarded[S] fails Open {
+  present = Incremental.estimate(map.present)
+  start = Optimizer.optimize(present, agreed.append(map.trusted), DEFAULT_OPTIONS).state
+  suspects = candidates.map(|c| c.suspect)
+  found = Gnc.optimize(start, map.trusted, suspects, DEFAULT_OPTIONS)
+  (good, bad) = candidates.zip(found.weights).partition(|(_, w)| w > 0.5)
+  chosen = good.map(|(c, _)| c)
+  left_out = hopeless.append(bad.map(|(c, _)| c)).sort_by(|a, b| Ord.compare(b.number, a.number))
+  factors = map.trusted.append(chosen.map(|c| c.suspect.factor))
+  graph = Incremental.update(Incremental.empty(found.state, map.limits), |s| s, factors)
+  Guarded(present: graph, chosen:, left_out:, ..map)
+}
+
+# Adds each suspect that is left out but agrees with the graph now. The increase is that of the
+# quadratic functions. Where the angles are known badly, a false one can cost far more in truth, so the
+# sum has the last word.
+fn retried[S: State](map: Guarded[S]) -> Guarded[S] {
+  map.left_out.reverse().fold(Guarded(left_out: [], ..map), |acc, candidate| {
+    increase = Incremental.increase(acc.present, [candidate.suspect.factor])
+    c = Candidate(increase:, ..candidate)
+    out = Guarded(left_out: [c, ..acc.left_out], ..acc)
+    with_candidate(acc, c) match {
+      Some(more) where cost(more) <= cost(out) -> more
+      _                                        -> out
+    }
+  })
+}
+
+fn admitted[S: State](map: Guarded[S], suspects: List[Suspect[S]]) -> Guarded[S] {
+  suspects match {
+    [] -> map
+    [suspect, ..rest] -> {
+      increase = Incremental.increase(map.present, [suspect.factor])
+      c = Candidate(number: map.count, suspect:, increase:, supported: False)
+      map1 = Guarded(count: map.count + 1, ..map)
+      next = with_candidate(map1, c) match {
+        Some(more) -> more
+        None       -> without(map1, c)
+      }
+      admitted(next, rest)
+    }
+  }
+}
+
+# `None` if `c` does not agree with the graph. Also if the graph would be `Open` with it: next to a
+# prior that is weaker by many orders, a very precise suspect leaves nothing of it but rounding.
+fn with_candidate[S: State](map: Guarded[S], c: Candidate[S]) -> Option[Guarded[S]] {
+  if c.increase <= c.suspect.limit {
+    updated = Incremental.update(map.present, |s| s, [c.suspect.factor])
+    graph = Incremental.settled(updated, SETTLING)
+    Some(Guarded(present: graph, chosen: [c, ..map.chosen], ..map))
+  } else {
+    None
+  } escape {
+    Open(key: _) -> None
+  }
+}
+
+fn without[S: State](map: Guarded[S], c: Candidate[S]) -> Guarded[S] {
+  supporter(map, c) match {
+    None -> Guarded(left_out: [c, ..map.left_out], ..map)
+    Some(o) -> {
+      last = map.left_out.take(COMPARED).map(
+        |l| if l.number == o.number { Candidate(supported: True, ..l) } else { l },
+      )
+      others = last.append(map.left_out.drop(COMPARED))
+      Guarded(
+        left_out: [Candidate(supported: True, ..c), ..others],
+        hints: map.hints + 1,
+        pair: [c.suspect, o.suspect],
+        ..map,
+      )
+    }
+  }
+}
+
+fn is_hopeless[S](c: Candidate[S]) -> Bool {
+  c.increase > HOPELESS * c.suspect.limit
+}
+
+# One of the last suspects that were turned away, if it agrees with `c`. The one that fits has to be
+# the less precise of the two, so this looks at both ways round.
+fn supporter[S: State](map: Guarded[S], c: Candidate[S]) -> Option[Candidate[S]] {
+  others = map.left_out.take(COMPARED)
+  if others.is_empty() {
+    None
+  } else {
+    keys = [c, ..others].flat_map(|o| o.suspect.factor.keys)
+    m = Incremental.marginal(map.present, keys)
+    others.find(|o| fits(m, o.suspect, c.suspect) || fits(m, c.suspect, o.suspect))
+  }
+}
+
+fn certain[S](s: Suspect[S]) -> Factor[S] {
+  Factor.scaled(s.factor, CERTAIN)
+}
+
+# Whether `s` would come in if `sure` were certain. What the graph holds against `sure` is in both
+# sums, so it does not count here.
+fn fits[S: State](m: Marginal[S], s: Suspect[S], sure: Suspect[S]) -> Bool {
+  both = Incremental.increase_at(m, [certain(sure), s.factor])
+  both - Incremental.increase_at(m, [certain(sure)]) <= s.limit
+}

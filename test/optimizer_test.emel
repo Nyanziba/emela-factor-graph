@@ -1,0 +1,318 @@
+import Autodiff.Dual
+import Autodiff.Dual.{Dual}
+import Factor
+import Factor.{Factor}
+import Lie.Se2
+import Lie.Se2.{Se2}
+import Linalg.Mat3
+import Linalg.Mat3.{Mat3}
+import Linalg.Matrix
+import Linalg.Vec2.{Vec2}
+import Linalg.Vec3.{Vec3}
+import Math.Numeric.{Num, Real}
+import Optimizer
+import Optimizer.{Converged, DEFAULT_OPTIONS, Open, Options, OutOfIterations, Solution, Stuck}
+import Planar
+import Quadratic.{Quadratic}
+import Variables
+import Variables.{Both, Key, State, Variables}
+
+fn solved[S: State](start: S, factors: List[Factor[S]]) -> Solution[S] {
+  Optimizer.optimize(start, factors, DEFAULT_OPTIONS) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+# The variable that the factors leave open.
+fn open_key[S: State](start: S, factors: List[Factor[S]]) -> Option[Key] {
+  found = |k: Key| Some(k)
+  {
+    Optimizer.optimize(start, factors, DEFAULT_OPTIONS)
+    None
+  } escape {
+    Open(key:) -> found(key)
+  }
+}
+
+fn same(a: Se2[Float], b: Se2[Float]) -> Float {
+  a.local(b).norm()
+}
+
+fn line() -> Variables[Se2[Float]] {
+  Variables.of_kind(0, [0.0, 1.0, 2.0].map(|x| Se2.from_xy_angle(x, 0.0, 0.0)))
+}
+
+# The odometry says 1 and 1, and the loop closure says 1.7 where 2 is expected.
+fn measurements(vs: Variables[Se2[Float]]) -> List[Factor[Variables[Se2[Float]]]] {
+  forward = |x: Float| Se2.from_xy_angle(x, 0.0, 0.0)
+  i = Mat3.identity()
+  [
+    Planar.between(|s| s, vs.key(0), vs.key(1), forward(1.0), i),
+    Planar.between(|s| s, vs.key(1), vs.key(2), forward(1.0), i),
+    Planar.between(|s| s, vs.key(0), vs.key(2), forward(1.7), i),
+  ]
+}
+
+@test
+fn a_loop_closure_is_shared_by_the_steps() {
+  vs = line()
+  prior = Planar.prior(|s| s, vs.key(0), Se2.identity(), Mat3.identity())
+  result = solved(vs, [prior, ..measurements(vs)])
+  xs = result.state.to_list().map(|p| p.translation().x)
+  assert xs.zip([0.0, 0.9, 1.8]).all(|(x, y)| Float.abs(x - y) < 1.0e-14)
+  assert Float.abs(result.cost - 0.03) < 1.0e-15
+  assert result.reason == Converged
+}
+
+@test
+fn stops_when_the_measurements_are_exact() {
+  [0, 1, 2, 3, 4].each(|k| {
+    turn = 0.13 + 0.07 * Float.from_int(k)
+    truth = List.range(0, 50).fold(
+      [Se2.identity()],
+      |acc, i| acc match {
+        [p, ..] -> {
+          [p.compose(Se2.from_xy_angle(1.0, 0.1, turn - 0.01 * Float.from_int(i))), ..acc]
+        }
+        [] -> []
+      },
+    ).reverse()
+    vs = Variables.of_kind(0, truth)
+    between = |i: Int, j: Int| {
+      (a, b) = (vs.key(i), vs.key(j))
+      Planar.between(|s| s, a, b, vs.at(a).between(vs.at(b)), Mat3.identity().scale(500.0))
+    }
+    factors = [
+      Planar.prior(|s| s, vs.key(0), Se2.identity(), Mat3.identity()),
+      between(0, 50),
+      between(10, 35),
+      ..List.range(0, 50).map(|i| between(i, i + 1)),
+    ]
+    start = Variables.of_kind(
+      0,
+      truth.enumerate().map(|(i, p)| {
+        wave = Float.from_int(i % 7 - 3) * 0.02
+        p.retract(Vec3(x: wave, y: -wave, z: wave))
+      }),
+    )
+    result = solved(start, factors)
+    assert result.reason == Converged
+    assert result.iterations <= 8
+    # The start may be the minimum already.
+    assert solved(vs, factors).reason == Converged
+  })
+}
+
+@test
+fn says_which_variable_is_open() {
+  vs = line()
+  # Without a prior, all poses can move together.
+  assert open_key(vs, measurements(vs)) match {
+    Some(_) -> True
+    None    -> False
+  }
+  # A pose that no factor touches.
+  prior = Planar.prior(|s| s, vs.key(0), Se2.identity(), Mat3.identity())
+  between = Planar.between(|s| s, vs.key(0), vs.key(2), Se2.identity(), Mat3.identity())
+  assert open_key(vs, [prior, between]) == Some(vs.key(1))
+}
+
+# Poses, and points of the plane that are seen from them.
+type World(poses: Variables[Se2[Float]], points: Variables[Vec2[Float]])
+
+impl World: State {
+  fn kinds(self) { self.poses.kinds().append(self.points.kinds()) }
+  fn moved_by(self, delta) {
+    (poses, rest) = self.poses.moved_by(delta)
+    (points, rest1) = self.points.moved_by(rest)
+    (World(poses:, points:), rest1)
+  }
+  fn moved_at(self, changes) {
+    World(poses: self.poses.moved_at(changes), points: self.points.moved_at(changes))
+  }
+}
+
+fn moved_pose(p: Se2[Float], delta: List[Dual[Float]]) -> Se2[Dual[Float]] {
+  delta match {
+    [x, y, z] -> {
+      t = p.translation()
+      Se2.from_xy_angle(Dual.constant(t.x), Dual.constant(t.y), Dual.constant(p.angle())).retract(
+        Vec3(x:, y:, z:),
+      )
+    }
+    _ -> panic("a pose has three numbers")
+  }
+}
+
+fn moved_point(p: Vec2[Float], delta: List[Dual[Float]]) -> Vec2[Dual[Float]] {
+  delta match {
+    [x, y] -> Vec2(x: Dual.constant(p.x), y: Dual.constant(p.y)).add(Vec2(x:, y:))
+    _      -> panic("a point has two numbers")
+  }
+}
+
+# The point was seen at `measured` in the frame of the pose.
+fn sighting(pose: Key, point: Key, measured: Vec2[Float]) -> Factor[World] {
+  Factor.from_residual(
+    [pose, point],
+    Matrix.identity(2).scale(100.0),
+    |w: World, ds| ds match {
+      [da, db] -> {
+        seen = moved_pose(w.poses.at(pose), da).inverse().act(moved_point(w.points.at(point), db))
+        [seen.x.sub(Dual.constant(measured.x)), seen.y.sub(Dual.constant(measured.y))]
+      }
+      _ -> []
+    },
+  )
+}
+
+# The point is in the middle of two poses. The keys are not in the order of the state.
+fn middle(point: Key, a: Key, b: Key) -> Factor[World] {
+  Factor.from_residual(
+    [b, point, a],
+    Matrix.identity(2),
+    |w: World, ds| ds match {
+      [db, dp, da] -> {
+        p = moved_point(w.points.at(point), dp)
+        ta = moved_pose(w.poses.at(a), da).translation()
+        tb = moved_pose(w.poses.at(b), db).translation()
+        d = p.add(p).sub(ta).sub(tb)
+        [d.x, d.y]
+      }
+      _ -> []
+    },
+  )
+}
+
+@test
+fn finds_poses_and_points_together() {
+  true_poses = [(0.0, 0.0, 0.0), (2.0, 0.5, 0.7), (3.0, 2.5, 1.6)].map(
+    |(x, y, angle)| Se2.from_xy_angle(x, y, angle),
+  )
+  # The first point is in the middle of the first two poses.
+  true_points = [Vec2(x: 1.0, y: 0.25), Vec2(x: 4.0, y: 1.0)]
+  start = World(
+    poses: Variables.of_kind(0, true_poses.map(|p| p.retract(Vec3(x: 0.1, y: -0.2, z: 0.15)))),
+    points: Variables.of_kind(1, true_points.map(|p| p.add(Vec2(x: 0.3, y: 0.2)))),
+  )
+  pose = |i: Int| start.poses.key(i)
+  point = |i: Int| start.points.key(i)
+  sightings = true_poses.enumerate().flat_map(
+    |(i, p)| true_points.enumerate().map(|(j, q)| sighting(pose(i), point(j), p.inverse().act(q))),
+  )
+  result = solved(
+    start,
+    [
+      Planar.prior(|w: World| w.poses, pose(0), Se2.identity(), Mat3.identity()),
+      middle(point(0), pose(0), pose(1)),
+      ..sightings,
+    ],
+  )
+  assert result.reason == Converged
+  assert result.cost < 1.0e-20
+  result.state.poses.to_list().zip(true_poses).each(|(a, b)| {
+    assert same(a, b) < 1.0e-10
+  })
+  result.state.points.to_list().zip(true_points).each(|(a, b)| {
+    assert a.sub(b).norm() < 1.0e-10
+  })
+}
+
+@test
+fn a_state_of_two_kinds_can_be_a_pair() {
+  start = Both(
+    first: Variables.of_kind(0, [Vec2(x: 5.0, y: 5.0)]),
+    second: Variables.of_kind(1, [Vec3(x: 1.0, y: 2.0, z: 3.0)]),
+  )
+  (a, b) = (start.first.key(0), start.second.key(0))
+  result = solved(
+    start,
+    [
+      Factor.from_residual(
+        [a],
+        Matrix.identity(2),
+        |s: Both[Variables[Vec2[Float]], Variables[Vec3[Float]]], ds| {
+          p = s.first.at(a)
+          ds.flat_map(|d| d).zip([p.x, p.y]).map(|(d, x)| d.add(Dual.constant(x)))
+        },
+      ),
+      Factor.from_residual(
+        [b],
+        Matrix.identity(3),
+        |s: Both[Variables[Vec2[Float]], Variables[Vec3[Float]]], ds| {
+          p = s.second.at(b)
+          ds.flat_map(|d| d).zip([p.x, p.y, p.z]).map(|(d, x)| d.add(Dual.constant(x)))
+        },
+      ),
+    ],
+  )
+  assert result.state.first.to_list() == [Vec2(x: 0.0, y: 0.0)]
+  assert result.state.second.to_list() == [Vec3(x: 0.0, y: 0.0, z: 0.0)]
+}
+
+# The angle of `(1, x)` was measured as 0. The Gauss-Newton method alone runs away from any start
+# with `|x| > 1.39..`.
+fn slope(key: Key) -> Factor[Variables[Vec2[Float]]] {
+  Factor.from_residual(
+    [key],
+    Matrix.identity(2),
+    |s: Variables[Vec2[Float]], ds| ds match {
+      [d] -> {
+        p = moved_point(s.at(key), d)
+        [Real.atan(p.x), p.y]
+      }
+      _ -> []
+    },
+  )
+}
+
+@test
+fn makes_steps_shorter_when_they_go_too_far() {
+  start = Variables.of_kind(0, [Vec2(x: 10.0, y: 1.0)])
+  result = solved(start, [slope(start.key(0))])
+  assert result.reason == Converged
+  assert result.cost < 1.0e-20
+}
+
+@test
+fn stops_at_the_limit_of_iterations() {
+  start = Variables.of_kind(0, [Vec2(x: 10.0, y: 1.0)])
+  factors = [slope(start.key(0))]
+  first = (factors.head().map(|f| (f.linearize)(start).cost)).or(0.0)
+  result = Optimizer.optimize(start, factors, Options(iterations: 2, ..DEFAULT_OPTIONS)) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+  assert result.reason == OutOfIterations
+  assert result.iterations == 2
+  assert result.cost <= first
+}
+
+@test
+fn gives_up_when_the_derivatives_are_wrong() {
+  start = Variables.of_kind(0, [Vec2(x: 1.0, y: 1.0)])
+  right = slope(start.key(0))
+  # Points uphill.
+  wrong = Factor(keys: right.keys, linearize: |s| {
+    q = (right.linearize)(s)
+    Quadratic(vectors: q.vectors.map(|v| v.neg()), ..q)
+  })
+  result = solved(start, [wrong])
+  assert result.reason == Stuck
+  assert result.state == start
+}
+
+@test
+fn a_cost_that_is_not_a_number_is_no_open_variable() {
+  vs = line()
+  prior = Planar.prior(|s| s, vs.key(0), Se2.identity(), Mat3.identity())
+  broken = Planar.between(
+    |s| s,
+    vs.key(0),
+    vs.key(2),
+    Se2.from_xy_angle(0.0 / 0.0, 0.0, 0.0),
+    Mat3.identity(),
+  )
+  result = solved(vs, [prior, broken, ..measurements(vs)])
+  assert result.reason == Stuck
+  assert result.state == vs
+}
