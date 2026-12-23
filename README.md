@@ -123,18 +123,14 @@ Incremental.estimate(Guarded.graph(map))
 
 長く走って位置があいまいになるほど、分散が増えて、線も自然にゆるみます。
 
-先に来た間違いを信じてしまうことはあります。そのあと弾いたループどうしが合っていれば、`needs_review` が真になります。
+先に来た間違いを信じてしまうことはあります。そのあと弾いたループどうしが合っていれば、`needs_review` が真になります。`reviewed` は、どれを使うかを全体で決め直します。
 
 ```emela
-map1 = if Guarded.needs_review(map) {
-  Guarded.reviewed(map, Incremental.estimate(Guarded.graph(map)))
-} else {
-  map
-}
+map1 = if Guarded.needs_review(map) { Guarded.reviewed(map) } else { map }
 ```
 
 - `reviewed` は全体を解き直すので、3500 姿勢の地図で数秒止まります。弾いたループが多いほど長くかかります。待てる時に呼んでください
-- 走り終わったら、信じる因子だけで解いた状態からも `reviewed` を呼び、最後に `retried` を呼ぶと、取りこぼしが減ります
+- 走り終わったら、`needs_review` が偽でも 1 度 `reviewed` を呼んでください。信じる因子だけの解から見直すので、信じてしまった間違いに引っぱられません
 - 線は `limit_9999` を勧めます。`limit_99` は、本物も 100 本に 1 本は弾きます。誤差の見積もりが小さすぎたときに、捨てる本物の数も `limit_9999` より多くなりました
 - 推定をさらに細かくしたいときは、`Guarded.graph(map)` に、上の `with_limits` と空の更新を使ってください
 - 同じ向きにずれた間違いが続くと、残ることがあります。結果は [SPEC](SPEC.md) の「M5b の結果」にあります
@@ -203,9 +199,9 @@ d0 = (0.3 - 0.1 - 0.2) / 3 = 0
 | 手で解いたこと | ファイル |
 |---|---|
 | ズレと、式の数を求める | `planar.emel`、`factor.emel`、`quadratic.emel` |
-| どの変数から消すか決める | `ordering.emel` |
-| 誰が誰に情報を渡すかを決める | `structure.emel` |
-| 消して、逆の順に戻る | `elimination.emel` |
+| どの変数から消すか決める | `emath` の `sparse` の `ordering.emel` |
+| 誰が誰に情報を渡すかを決める | `emath` の `sparse` の `structure.emel` |
+| 消して、逆の順に戻る | `emath` の `sparse` の `elimination.emel` |
 | 動かして、小さくならなければ歩幅を縮める | `optimizer.emel` |
 
 角度があると、式は今の値の近くでだけ正しくなります。そのため、動かしたあとに 1 からやり直し、合計が減らなくなるまで繰り返します。
