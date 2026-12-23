@@ -51,19 +51,30 @@ result = Gnc.optimize(poses, odometry, suspects, DEFAULT_OPTIONS)
 ```emela
 import FactorGraph.Incremental
 import FactorGraph.Incremental.{DEFAULT_LIMITS, Limits}
+import FactorGraph.Variables.{Key}
 
-start = Variables.of_kind(0, [])
-graph = Incremental.empty(start, DEFAULT_LIMITS)
+# i 番目の姿勢の名前。まだ足していない姿勢にも使える
+pose = |i: Int| Key(kind: 0, index: i, dimension: 3)
 
-# 動くたびに：新しい姿勢の見込み guess と、その測定 factors を足す
-graph1 = Incremental.update(graph, |poses| Variables.added(poses, [guess]), factors)
+# 最初の姿勢
+empty = Incremental.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+origin = Planar.prior(|s| s, pose(0), Se2.identity(), information)
+graph = Incremental.update(empty, |poses| Variables.added(poses, [Se2.identity()]), [origin])
 
-# 最新の姿勢だけを取り出す。全員分は Incremental.estimate(graph1)
-last = Incremental.estimate_of(graph1, [key])
+# 動くたびに：1 つ前の推定から次の姿勢を見込み、姿勢と測定を足す
+last = Incremental.estimate_of(graph, [pose(0)]).at(pose(0))
+guess = last.compose(forward(1.0))
+step = Planar.between(|s| s, pose(0), pose(1), forward(1.0), information)
+graph1 = Incremental.update(graph, |poses| Variables.added(poses, [guess]), [step])
 
-# key の姿勢がどれくらい不確かか（3×3）
-Incremental.covariance(graph1, [key])
+# 全員の今の推定
+Incremental.estimate(graph1)
+
+# 姿勢 1 がどれくらい不確かか（3×3、x、y、角度の順）
+Incremental.covariance(graph1, [pose(1)])
 ```
+
+この例の共分散の対角は 2、3、2 です。x と角度は、最初の姿勢の分散 1 に、1 歩の分散 1 が足されます。y にはもう 1 が足されます。最初の姿勢の向きのぶれが、1 m 先では横のずれになるためです。
 
 - 渡した `graph` は変わりません。更新が `Open` で失敗したら、前の `graph` から続けられます
 - `DEFAULT_LIMITS` では、速さのために 1 mm ほどの変化を伝えません。走り終わったら、しきい値を 0 にして数回更新すると、まとめて解いた解になります
