@@ -701,8 +701,9 @@ fn three_and_then_good_ones(k: Int) -> List[Suspect[Variables[Se2[Float]]]] {
 
 @test
 fn a_review_starts_from_the_two_that_agree() {
-  # From the trusted factors alone, a review finds one false and two good ones. That is worse than the
-  # three that are in use. How well the first pose is known does not matter.
+  # From the trusted factors alone, a review finds one false and two good ones, and one more false one
+  # comes in after that. This is worse than the three that are in use. How well the first pose is
+  # known does not matter.
   [updated(nothing(), 0, []), unknown_place()].each(|start| {
     map = walked(start, 1, 28, three_and_then_good_ones)
     assert Guarded.used(map) == List.range(0, 7).map(|n| n < 3)
