@@ -38,7 +38,7 @@
 import Factor
 import Factor.{Factor}
 import Gnc
-import Gnc.{Consensus, Suspect}
+import Gnc.{Suspect}
 import Incremental
 import Incremental.{Incremental, Limits, Marginal}
 import Optimizer
@@ -102,7 +102,8 @@ pub fn empty[S: State](state: S, limits: Limits) -> Guarded[S] {
 
 ## Adds variables and factors as `Incremental.update` does, and then those of `suspects` that agree
 ## with the graph, one after the other. A suspect with which the graph would be `Open` is left out.
-## `Open` if the trusted factors and the suspects in use do not determine a variable.
+## `Open` if the trusted factors and the suspects in use do not determine a variable, or if a trusted
+## factor has a number that is not finite.
 pub fn update[S: State](
   map: Guarded[S],
   grow: fn(S) -> S fails {} uses {},
@@ -148,28 +149,28 @@ pub fn needs_review[S](map: Guarded[S]) -> Bool {
   map.hints >= map.wait
 }
 
-## Decides again which suspects are used. The answer is taken if it has a smaller `cost`. Then each
+## Decides again which suspects are used. An answer is taken if it has a smaller `cost`. Then each
 ## suspect that is still left out gets another chance, as many a good one was hopeless next to a false
-## one. `Open` as in `update`.
+## one. An answer with which the graph would be `Open` does not count.
 ##
 ## This is for when `needs_review`. It is also worth its time once at the end, as a false suspect can
 ## be in use without a sign. It takes much longer than an update, as it solves the whole graph many
 ## times.
-pub fn reviewed[S: State](map: Guarded[S]) -> Guarded[S] fails Open {
+pub fn reviewed[S: State](map: Guarded[S]) -> Guarded[S] {
   (hopeless, others) = map.left_out.partition(|c| is_hopeless(c) && !c.supported)
   candidates = others.append(map.chosen)
-  suspects = candidates.map(|c| c.suspect)
-  found = decided(map, suspects)
-  (good, bad) = candidates.zip(found.weights).partition(|(_, w)| w > 0.5)
-  chosen = good.map(|(c, _)| c)
-  left_out = hopeless.append(bad.map(|(c, _)| c)).sort_by(|a, b| Ord.compare(b.number, a.number))
-  factors = map.trusted.append(chosen.map(|c| c.suspect.factor))
-  graph = Incremental.update(Incremental.empty(found.state, map.limits), |s| s, factors)
-  next = Guarded(present: graph, chosen:, left_out:, ..map)
-  better = if cost(next) < cost(map) { next } else { map }
+  # The solution of the trusted factors alone knows of no false suspect. But after a long way, the
+  # odometry may be wrong by more than half a turn, and this start with it. With the two that agree,
+  # the solution stays near the estimate. The false one has bent that, but the closures before it have
+  # kept count of the turns.
+  starts = if map.pair.is_empty() { [[]] } else { [map.pair.map(|s| s.factor), []] }
+  answers = starts.filter_map(
+    |agreed| Some(answer(map, agreed, candidates, hopeless)) escape { Open(key: _) -> None },
+  )
+  better = answers.fold(map, |acc, next| if cost(next) < cost(acc) { next } else { acc })
   best = retried(Guarded(left_out: [], ..better), better.left_out.reverse())
   won = cost(map) - cost(best)
-  limit = suspects.fold(0.0, |acc, s| Float.max(acc, s.limit))
+  limit = candidates.fold(0.0, |acc, c| Float.max(acc, c.suspect.limit))
   wait = if won > WORTH * limit {
     1
   } else {
@@ -178,38 +179,23 @@ pub fn reviewed[S: State](map: Guarded[S]) -> Guarded[S] fails Open {
   Guarded(hints: 0, pair: [], wait:, ..best)
 }
 
-# What `Gnc` decides. At a sign it is asked twice, and the answer with the smaller sum counts.
-#
-# Once it starts from the solution of the trusted factors alone, which knows of no false suspect. But
-# after a long way, the odometry may be wrong by more than half a turn, and this start with it. So once
-# it starts from the solution of the trusted factors and of the two that agree, next to the estimate.
-# The false one has bent the estimate, but the closures before it have kept count of the turns.
-fn decided[S: State](map: Guarded[S], suspects: List[Suspect[S]]) -> Consensus[S] fails Open {
-  alone = decided_from(map, [], suspects)
-  if needs_review(map) {
-    agreed = decided_from(map, map.pair.map(|s| s.factor), suspects)
-    if total(agreed, suspects) <= total(alone, suspects) { agreed } else { alone }
-  } else {
-    alone
-  }
-}
-
-fn decided_from[S: State](
+# What `Gnc` decides on `candidates`, starting from the solution of the trusted factors and `agreed`.
+fn answer[S: State](
   map: Guarded[S],
   agreed: List[Factor[S]],
-  suspects: List[Suspect[S]],
-) -> Consensus[S] fails Open {
+  candidates: List[Candidate[S]],
+  hopeless: List[Candidate[S]],
+) -> Guarded[S] fails Open {
   present = Incremental.estimate(map.present)
   start = Optimizer.optimize(present, agreed.append(map.trusted), DEFAULT_OPTIONS).state
-  Gnc.optimize(start, map.trusted, suspects, DEFAULT_OPTIONS)
-}
-
-# The sum that a review makes small.
-fn total[S](found: Consensus[S], suspects: List[Suspect[S]]) -> Float {
-  suspects.zip(found.weights).fold(
-    found.cost,
-    |acc, (s, w)| if w > 0.5 { acc } else { acc + s.limit },
-  )
+  suspects = candidates.map(|c| c.suspect)
+  found = Gnc.optimize(start, map.trusted, suspects, DEFAULT_OPTIONS)
+  (good, bad) = candidates.zip(found.weights).partition(|(_, w)| w > 0.5)
+  chosen = good.map(|(c, _)| c)
+  left_out = hopeless.append(bad.map(|(c, _)| c)).sort_by(|a, b| Ord.compare(b.number, a.number))
+  factors = map.trusted.append(chosen.map(|c| c.suspect.factor))
+  graph = Incremental.update(Incremental.empty(found.state, map.limits), |s| s, factors)
+  Guarded(present: graph, chosen:, left_out:, ..map)
 }
 
 # Adds each of `candidates` that agrees with the graph now, and leaves the others out. The increase is
@@ -265,9 +251,10 @@ fn without[S: State](map: Guarded[S], c: Candidate[S]) -> Guarded[S] {
   supporter(map, c) match {
     None -> Guarded(left_out: [c, ..map.left_out], ..map)
     Some(o) -> {
-      others = map.left_out.map(
+      last = map.left_out.take(COMPARED).map(
         |l| if l.number == o.number { Candidate(supported: True, ..l) } else { l },
       )
+      others = last.append(map.left_out.drop(COMPARED))
       Guarded(
         left_out: [Candidate(supported: True, ..c), ..others],
         hints: map.hints + 1,

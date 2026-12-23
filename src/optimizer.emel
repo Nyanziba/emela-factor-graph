@@ -48,6 +48,9 @@ pub type Solution[S](state: S, cost: Float, iterations: Int, reason: Reason)
 
 ## The factors do not say where this variable is. It has no factor, or its whole group can move
 ## without changing any cost, as poses do without a prior.
+##
+## An update of `Incremental` or `Guarded` also fails so if the cost of a factor is not finite. Then
+## `key` is the first variable of this factor.
 pub error Open(key: Key) derive Eq, Show
 
 # The damping after the first step that failed, relative to the diagonal, and the factors by which

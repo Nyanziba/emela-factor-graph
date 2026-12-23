@@ -284,6 +284,31 @@ fn settles_at_the_solution_of_the_whole_graph() {
 }
 
 @test
+fn settling_stops_after_the_rounds_that_it_was_given() {
+  # The residual is the square root of the distance from 0, with its sign. One iteration leads from `x`
+  # to `-x`, and the next one back, for ever.
+  root = Factor.from_jacobians(
+    [point(0)],
+    Matrix.identity(2),
+    |s: Both[Variables[Se2[Float]], Variables[Vec2[Float]]]| {
+      p = s.second.at(point(0))
+      r = Math.sqrt(Float.abs(p.x))
+      (
+        Vector.from_list([if p.x < 0.0 { 0.0 - r } else { r }, p.y]),
+        [Matrix.from_rows([[0.5 / r, 0.0], [0.0, 1.0]])],
+      )
+    },
+  )
+  start = Growth(poses: [], points: [Vec2(x: 1.0, y: 0.0)], factors: [root])
+  graph = update(Incremental.empty(nothing(), DEFAULT_LIMITS), start)
+  [(0, 0.0 - 1.0), (3, 1.0), (10, 0.0 - 1.0)].each(|(rounds, x)| {
+    last = Incremental.settled(graph, rounds) escape { Open(key:) -> panic("#{key} is open") }
+    assert Incremental.is_moving(last)
+    assert Incremental.estimate(last).second.at(point(0)).x == x
+  })
+}
+
+@test
 fn tells_when_the_covariance_is_not_that_of_the_estimate_yet() {
   # The second pose turns out to be elsewhere than its first value says.
   turned = Se2.from_xy_angle(0.0, 1.0, 1.5)
