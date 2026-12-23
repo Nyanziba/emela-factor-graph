@@ -130,7 +130,7 @@ Incremental.estimate(Guarded.graph(map))
 map1 = if Guarded.needs_review(map) { Guarded.reviewed(map) } else { map }
 ```
 
-- `reviewed` は全体を何度か解き直すので、3500 姿勢の地図で 1〜7 秒止まります（Apple M4）。弾いたループが多いほど長くかかります。待てる時に呼んでください
+- `reviewed` は全体を何度か解き直すので、3500 姿勢の地図で 1〜9 秒止まります（Apple M4）。弾いたループが多いほど長くかかります。誤差を大きく見積もりすぎると、数十秒かかることもあります。待てる時に呼んでください
 - 走り終わったら、`needs_review` が偽でも 1 度 `reviewed` を呼んでください。合図が出ないまま、間違いが残っていることがあります
 - 線は `limit_9999` を勧めます。`limit_99` は、本物も 100 本に 1 本は弾きます。誤差の見積もりが小さすぎたときに、捨てる本物の数も `limit_9999` より多くなりました
 - 推定をさらに細かくしたいときは、`Guarded.graph(map)` に、上の `with_limits` と `settled` を使ってください
