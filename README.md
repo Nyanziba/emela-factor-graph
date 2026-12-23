@@ -84,7 +84,57 @@ exact = Incremental.with_limits(graph1, Limits(relinearize: 0.0, update: 0.0))
 Incremental.update(exact, |poses| poses, [])
 ```
 
-- 間違ったループを捨てる機能は、まだありません。走り終わったあとに `Gnc.optimize` を使ってください
+- 間違ったループが混ざるときは、次の `Guarded` を使います
+
+### 間違ったループを捨てながら
+
+`Guarded` は、ループをグラフに入れる前に調べます。
+
+```emela
+import FactorGraph.Guarded
+
+forward = |x: Float| Se2.from_xy_angle(x, 0.0, 0.0)
+measured = |i: Int, j: Int, x: Float| Planar.between(|s| s, pose(i), pose(j), forward(x), information)
+
+# 1 m ずつ 3 回進んだ
+start = [forward(0.0), forward(1.0), forward(2.0), forward(3.0)]
+odometry = [origin, measured(0, 1, 1.0), measured(1, 2, 1.0), measured(2, 3, 1.0)]
+# 最初の姿勢から 30 m という間違いと、2.9 m という本物
+suspects = [measured(0, 3, 30.0), measured(0, 3, 2.9)].map(
+  |f| Suspect(factor: f, limit: Robust.limit_9999(3)),
+)
+
+empty = Guarded.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+map = Guarded.update(empty, |poses| Variables.added(poses, start), odometry, suspects)
+Guarded.used(map)
+# [False, True]
+Incremental.estimate(Guarded.graph(map))
+# x は 0、0.975、1.95、2.925
+```
+
+調べるのは、「足すと、ズレの合計の最小値がいくら増えるか」です。上の例は手で計算できます。
+
+- 3 歩進んだので、距離の見込みは 3 m、分散は 1 + 1 + 1 = 3
+- 測定の分散は 1 なので、見込みとの差の分散は 3 + 1 = 4
+- 30 m なら、増える量は 27² ÷ 4 = 182.25。線（21.1）を超えるので入れない
+- 2.9 m なら、0.1² ÷ 4 = 0.0025。入れる
+
+長く走って位置があいまいになるほど、分散が増えて、線も自然にゆるみます。
+
+先に来た間違いを信じてしまうことはあります。そのあと弾いたループどうしが合っていれば、`needs_review` が真になります。
+
+```emela
+map1 = if Guarded.needs_review(map) {
+  Guarded.reviewed(map, Incremental.estimate(Guarded.graph(map)))
+} else {
+  map
+}
+```
+
+- `reviewed` は全体を解き直すので、3500 姿勢の地図で 2〜5 秒ほど止まります。待てる時に呼んでください
+- 走り終わったら、信じる因子だけで解いた状態からも `reviewed` を呼び、最後に `retried` を呼ぶと、取りこぼしが減ります
+- 線は `limit_9999` を勧めます。`limit_99` は、本物も 100 本に 1 本は弾きます。誤差の見積もりが小さすぎたときに、捨てる本物の数も `limit_9999` より多くなりました
+- 疑う因子だけでは、変数は決まりません。新しい姿勢には、信じる因子を必ず 1 つ付けてください
 
 ## 手で解く
 
