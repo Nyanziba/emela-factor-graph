@@ -149,9 +149,9 @@ pub fn needs_review[S](map: Guarded[S]) -> Bool {
   map.hints >= map.wait
 }
 
-## Decides again which suspects are used. An answer is taken if it has a smaller `cost`. Then each
-## suspect that is still left out gets another chance, as many a good one was hopeless next to a false
-## one. An answer with which the graph would be `Open` does not count.
+## Decides again which suspects are used. An answer is taken if it has a smaller `cost`. With it or
+## without it, each suspect that is left out gets another chance, as many a good one was hopeless next
+## to a false one. An answer with which the graph would be `Open` does not count.
 ##
 ## This is for when `needs_review`. It is also worth its time once at the end, as a false suspect can
 ## be in use without a sign. It takes much longer than an update, as it solves the whole graph many
@@ -165,10 +165,12 @@ pub fn reviewed[S: State](map: Guarded[S]) -> Guarded[S] {
   # kept count of the turns.
   starts = if map.pair.is_empty() { [[]] } else { [map.pair.map(|s| s.factor), []] }
   answers = starts.filter_map(
-    |agreed| Some(answer(map, agreed, candidates, hopeless)) escape { Open(key: _) -> None },
+    |agreed| Some(retried(answer(map, agreed, candidates, hopeless))) escape {
+      Open(key: _) -> None
+    },
   )
   better = answers.fold(map, |acc, next| if cost(next) < cost(acc) { next } else { acc })
-  best = retried(Guarded(left_out: [], ..better), better.left_out.reverse())
+  best = if cost(better) < cost(map) { better } else { retried(map) }
   won = cost(map) - cost(best)
   limit = candidates.fold(0.0, |acc, c| Float.max(acc, c.suspect.limit))
   wait = if won > WORTH * limit {
@@ -198,23 +200,19 @@ fn answer[S: State](
   Guarded(present: graph, chosen:, left_out:, ..map)
 }
 
-# Adds each of `candidates` that agrees with the graph now, and leaves the others out. The increase is
-# that of the quadratic functions. Where the angles are known badly, a false one can cost far more in
-# truth, so the sum has the last word.
-fn retried[S: State](map: Guarded[S], candidates: List[Candidate[S]]) -> Guarded[S] {
-  candidates match {
-    [] -> map
-    [candidate, ..rest] -> {
-      increase = Incremental.increase(map.present, [candidate.suspect.factor])
-      c = Candidate(increase:, ..candidate)
-      out = Guarded(left_out: [c, ..map.left_out], ..map)
-      next = with_candidate(map, c) match {
-        Some(more) where cost(more) <= cost(out) -> more
-        _                                        -> out
-      }
-      retried(next, rest)
+# Adds each suspect that is left out but agrees with the graph now. The increase is that of the
+# quadratic functions. Where the angles are known badly, a false one can cost far more in truth, so the
+# sum has the last word.
+fn retried[S: State](map: Guarded[S]) -> Guarded[S] {
+  map.left_out.reverse().fold(Guarded(left_out: [], ..map), |acc, candidate| {
+    increase = Incremental.increase(acc.present, [candidate.suspect.factor])
+    c = Candidate(increase:, ..candidate)
+    out = Guarded(left_out: [c, ..acc.left_out], ..acc)
+    with_candidate(acc, c) match {
+      Some(more) where cost(more) <= cost(out) -> more
+      _                                        -> out
     }
-  }
+  })
 }
 
 fn admitted[S: State](map: Guarded[S], suspects: List[Suspect[S]]) -> Guarded[S] {

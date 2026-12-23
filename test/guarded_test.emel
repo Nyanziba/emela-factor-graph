@@ -718,6 +718,22 @@ fn a_review_at_the_end_starts_from_the_two_that_agree_too() {
 }
 
 @test
+fn a_review_compares_its_answers_after_the_second_chance() {
+  # The last two agree at a wrong place. From them, the review finds these two. From the trusted
+  # factors alone, it finds only the rough good one, which is worse. But then the three precise ones
+  # come in, which were hopeless next to the false one that is in use.
+  far = [0, 3, 6].map(|n| far_off(1, n))
+  rough = seen(Se2.identity(), 16.0)
+  precise = seen(Se2.identity(), 4000.0)
+  wrong = seen(shifted(1, Se2.from_xy_angle(-4.0, 1.0, -0.5)), 400.0)
+  good_ones = [rough, precise, precise, precise].flat_map(|s| [s, ..far])
+  map = updated(fooled(1, 4000.0), 22, good_ones.append([wrong, wrong]))
+  assert Guarded.used(map) == List.range(0, 19).map(|n| n == 0)
+  assert Guarded.needs_review(map)
+  assert Guarded.used(Guarded.reviewed(map)) == List.range(0, 19).map(|n| n < 16 && n % 4 == 1)
+}
+
+@test
 fn the_limits_of_what_is_left_out_count() {
   # The two false ones fit the odometry. With them, the factors in use cost 0.03, but three limits are
   # lost. With the three good ones, 2 m off, they cost 4.2, and two limits are lost.
