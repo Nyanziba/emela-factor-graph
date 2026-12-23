@@ -1,0 +1,648 @@
+# A factor graph that grows, and its solution after each step (iSAM2, Kaess et al. 2012).
+#
+# ```emela
+# import FactorGraph.Incremental
+# import FactorGraph.Incremental.{DEFAULT_LIMITS}
+#
+# graph = Incremental.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+# # Each time the robot has moved, its next pose and the measurements of it.
+# graph1 = Incremental.update(graph, |poses| Variables.added(poses, [guess]), factors)
+# poses = Incremental.estimate(graph1)
+# ```
+#
+# A new factor changes the elimination only from its variables on. So the fronts are kept as a tree
+# with the last one at the root, and an update takes away the fronts of the variables that it
+# touches and all fronts above them. Their variables are eliminated again, in an order of their
+# own. The subtrees that hung below stay as they are, and what they left for their parents is added
+# again.
+#
+# Each factor is replaced by a quadratic function at the point `base`, and the estimate is `base`
+# moved by `change`. A variable of `base` moves only when its change gets large. Then all factors
+# that touch it are replaced again.
+#
+# Variables have a number here that never changes, in the order in which they came. So have their
+# tiles.
+
+import Elimination
+import Elimination.{Eliminated, Reduced, Remainder, Stopped}
+import Factor.{Factor}
+import Linalg.Mat3
+import Linalg.Mat3.{Mat3}
+import Linalg.Matrix
+import Linalg.Matrix.{Matrix}
+import Linalg.Vec3.{Vec3}
+import Optimizer.{Open}
+import Quadratic
+import Quadratic.{Quadratic}
+import Std.Array
+import Std.Array.{Array}
+import Structure
+import Structure.{Front, Inside, Outside}
+import Table
+import Tile
+import Tile.{ORIGIN, Tiles, ZERO}
+import Variables.{Key, State}
+
+## How far the result may be from the solution of the whole graph. Both are compared with the largest
+## number in the change of a variable, so they are in its units: meters and radians for a pose.
+##
+## Over `relinearize`, the factors of a variable are replaced by new quadratic functions. Up to
+## `update`, a difference is not carried on to the variables that depend on it. If both are 0, an
+## update is one iteration of the Gauss-Newton method on the whole graph, up to rounding.
+pub type Limits(relinearize: Float, update: Float)
+  derive Eq, Show
+
+pub const DEFAULT_LIMITS = Limits(relinearize: 0.1, update: 0.001)
+
+## A graph and its solution. An update leaves the graph that it was given as it was.
+pub opaque type Incremental[S](
+  limits: Limits,
+  base: S,
+  # The numbers of the variables of each kind.
+  kinds: List[Numbered],
+  count: Int,
+  tiles: Int,
+  variables: Array[Array[Entry]],
+  # For each variable, the numbers of its factors.
+  touching: Array[Array[List[Int]]],
+  factor_count: Int,
+  factors: Array[Array[Option[Held[S]]]],
+  # For each tile, its variable, its change, and the front that eliminates it. A front has the
+  # number of its last pivot.
+  owners: Array[Array[Int]],
+  changes: Array[Array[Vec3[Float]]],
+  homes: Array[Array[Int]],
+  fronts: Array[Array[Option[Node]]],
+  parents: Array[Array[Int]],
+  # The variables whose change is over the limit.
+  far: List[Int],
+)
+
+type Numbered(id: Int, count: Int, numbers: Array[Array[Int]])
+
+type Entry(key: Key, tile: Int, size: Int)
+
+type Held[S](factor: Factor[S], members: List[Int], quadratic: Quadratic)
+
+# A front of the tree. `pivots` and `below` are tiles, in the order that they had when the front was
+# eliminated.
+type Node(
+  pivots: List[Int],
+  below: List[Int],
+  children: List[Int],
+  rows: Eliminated,
+  remainder: Remainder,
+)
+
+# No variable, tile or front has this number.
+const NONE = -1
+
+## A graph without factors. The variables of `state` come in with the first update.
+pub fn empty[S: State](state: S, limits: Limits) -> Incremental[S] {
+  Incremental(
+    limits:,
+    base: state,
+    kinds: [],
+    count: 0,
+    tiles: 0,
+    variables: Array.empty(),
+    touching: Array.empty(),
+    factor_count: 0,
+    factors: Array.empty(),
+    owners: Array.empty(),
+    changes: Array.empty(),
+    homes: Array.empty(),
+    fronts: Array.empty(),
+    parents: Array.empty(),
+    far: [],
+  )
+}
+
+## Adds variables and factors, and moves the solution. `grow` adds the new variables with their
+## first values, and must not change the others: it is not given their estimate. A factor can touch
+## old and new variables.
+##
+## An update without anything new is one more iteration. `Open` if the factors do not determine a
+## variable; every new variable needs a factor that comes with it.
+pub fn update[S: State](
+  graph: Incremental[S],
+  grow: fn(S) -> S fails {} uses {},
+  factors: List[Factor[S]],
+) -> Incremental[S] fails Open {
+  g = relinearized(with_variables(graph, grow(graph.base)))
+  fresh = factors.map(|f| {
+    members = f.keys.map(|k| number(g.kinds, k))
+    if has_repeated(members) {
+      panic("Incremental.update was given a factor with the same variable twice: #{f.keys}")
+    }
+    Held(factor: f, members:, quadratic: (f.linearize)(g.base))
+  })
+  touched = distinct(fresh.flat_map(|h| h.members), g.count)
+  g1 = with_factors(g, fresh)
+  # What the factors of the variables that moved touch has to be eliminated again too.
+  around = graph.far.flat_map(|v| Table.at(g1.touching, v)).flat_map(|f| held(g1.factors, f).members)
+  dirty = touched.append(around).append(List.range(graph.count, g1.count))
+  g2 = eliminated_again(g1, distinct(dirty, g1.count), touched)
+  g2
+}
+
+## The present values of all variables.
+pub fn estimate[S: State](graph: Incremental[S]) -> S {
+  deltas = graph.base.kinds().flat_map(|k| {
+    numbered(graph.kinds, k.id) match {
+      Some(own) -> List.range(0, own.count).flat_map(
+        |i| tiles_of(Table.at(graph.variables, Table.at(own.numbers, i))).map(
+          |t| Table.at(graph.changes, t),
+        ),
+      )
+      None -> List.range(0, k.count * Quadratic.tiles_for(k.dimension)).map(|_| ORIGIN)
+    }
+  })
+  (state, _) = graph.base.moved_by(deltas)
+  state
+}
+
+## The sum of the costs of all factors at the estimate. This looks at every factor.
+pub fn cost[S: State](graph: Incremental[S]) -> Float {
+  state = estimate(graph)
+  List.range(0, graph.factor_count).fold(
+    0.0,
+    |acc, f| acc + (held(graph.factors, f).factor.linearize)(state).cost,
+  )
+}
+
+# New variables.
+
+fn with_variables[S: State](graph: Incremental[S], base: S) -> Incremental[S] {
+  kinds = base.kinds()
+  old = graph.kinds.all(|own| kinds.any(|k| k.id == own.id && k.count >= own.count))
+  if !old {
+    panic("Incremental.update: `grow` took variables away")
+  }
+  kinds.fold(Incremental(base:, ..graph), |g, k| {
+    own = numbered(g.kinds, k.id) match {
+      Some(n) -> n
+      None    -> Numbered(id: k.id, count: 0, numbers: Array.empty())
+    }
+    added = k.count - own.count
+    if added == 0 {
+      g
+    } else {
+      size = Quadratic.tiles_for(k.dimension)
+      count = g.count + added
+      tiles = g.tiles + added * size
+      indices = List.range(0, added)
+      entries = indices.map(|i| Entry(
+        key: Key(kind: k.id, index: own.count + i, dimension: k.dimension),
+        tile: g.tiles + i * size,
+        size:,
+      ))
+      blank = Entry(key: Key(kind: 0, index: 0, dimension: 0), tile: 0, size: 0)
+      numbers = indices.fold(
+        Table.grown(own.numbers, k.count, NONE),
+        |t, i| Table.set(t, own.count + i, g.count + i),
+      )
+      Incremental(
+        kinds: with_kind(g.kinds, Numbered(id: k.id, count: k.count, numbers:)),
+        count:,
+        tiles:,
+        variables: written(Table.grown(g.variables, count, blank), g.count, entries),
+        touching: Table.grown(g.touching, count, []),
+        owners: written(
+          Table.grown(g.owners, tiles, NONE),
+          g.tiles,
+          indices.flat_map(|i| List.range(0, size).map(|_| g.count + i)),
+        ),
+        changes: Table.grown(g.changes, tiles, ORIGIN),
+        homes: Table.grown(g.homes, tiles, NONE),
+        fronts: Table.grown(g.fronts, tiles, None),
+        parents: Table.grown(g.parents, tiles, NONE),
+        ..g,
+      )
+    }
+  })
+}
+
+# Puts `values` at `first` and the positions after it.
+fn written[A](t: Array[Array[A]], first: Int, values: List[A]) -> Array[Array[A]] {
+  values match {
+    []          -> t
+    [x, ..rest] -> written(Table.set(t, first, x), first + 1, rest)
+  }
+}
+
+fn numbered(kinds: List[Numbered], id: Int) -> Option[Numbered] {
+  kinds match {
+    []          -> None
+    [k, ..rest] -> if k.id == id { Some(k) } else { numbered(rest, id) }
+  }
+}
+
+fn with_kind(kinds: List[Numbered], kind: Numbered) -> List[Numbered] {
+  kinds match {
+    []          -> [kind]
+    [k, ..rest] -> if k.id == kind.id { [kind, ..rest] } else { [k, ..with_kind(rest, kind)] }
+  }
+}
+
+fn number(kinds: List[Numbered], key: Key) -> Int {
+  numbered(kinds, key.kind) match {
+    Some(k) where key.index >= 0 && key.index < k.count -> Table.at(k.numbers, key.index)
+    _ -> panic("Incremental was given #{key}, which is not in the state")
+  }
+}
+
+fn tiles_of(entry: Entry) -> List[Int] {
+  List.range(entry.tile, entry.tile + entry.size)
+}
+
+fn has_repeated(numbers: List[Int]) -> Bool {
+  numbers match {
+    []          -> False
+    [n, ..rest] -> rest.any(|m| m == n) || has_repeated(rest)
+  }
+}
+
+# `numbers`, which are less than `count`, without those that came before.
+fn distinct(numbers: List[Int], count: Int) -> List[Int] {
+  (kept, _) = numbers.fold(([], Table.repeat(False, count)), |(acc, seen), n| {
+    if Table.at(seen, n) { (acc, seen) } else { ([n, ..acc], Table.set(seen, n, True)) }
+  })
+  kept.reverse()
+}
+
+# Factors.
+
+fn held[S](factors: Array[Array[Option[Held[S]]]], index: Int) -> Held[S] {
+  Table.at(factors, index) match {
+    Some(h) -> h
+    None    -> panic("Incremental: there is no factor #{index}")
+  }
+}
+
+fn with_factors[S](g: Incremental[S], fresh: List[Held[S]]) -> Incremental[S] {
+  count = g.factor_count + fresh.length()
+  touching = fresh.enumerate().fold(
+    g.touching,
+    |t, (i, h)| h.members.fold(t, |t1, v| Table.push(t1, v, g.factor_count + i)),
+  )
+  factors = written(Table.grown(g.factors, count, None), g.factor_count, fresh.map(|h| Some(h)))
+  Incremental(touching:, factors:, factor_count: count, ..g)
+}
+
+# Moves the variables of `base` whose change is large, and replaces the factors that touch them.
+fn relinearized[S: State](g: Incremental[S]) -> Incremental[S] {
+  if g.far.is_empty() {
+    g
+  } else {
+    entries = g.far.map(|v| Table.at(g.variables, v))
+    base = g.base.moved_at(
+      entries.map(|e| (e.key, tiles_of(e).map(|t| Table.at(g.changes, t)))),
+    )
+    changes = entries.flat_map(tiles_of).fold(g.changes, |t, i| Table.set(t, i, ORIGIN))
+    numbers = distinct(g.far.flat_map(|v| Table.at(g.touching, v)), g.factor_count)
+    factors = numbers.fold(g.factors, |t, i| {
+      h = held(t, i)
+      Table.set(t, i, Some(Held(quadratic: (h.factor.linearize)(base), ..h)))
+    })
+    Incremental(base:, changes:, factors:, far: [], ..g)
+  }
+}
+
+# The elimination.
+
+# Eliminates the variables `dirty` and all that are eliminated after them. Those in `last` come at
+# the end.
+fn eliminated_again[S](
+  g: Incremental[S],
+  dirty: List[Int],
+  last: List[Int],
+) -> Incremental[S] fails Open {
+  entries = dirty.map(|v| Table.at(g.variables, v))
+  (removed, fronts) = lifted(
+    entries.map(|e| Table.at(g.homes, e.tile)),
+    g.parents,
+    g.fronts,
+    [],
+  )
+  # A front that was taken away has no variable outside of it above, so what is left of the
+  # children are whole subtrees.
+  orphans = removed.flat_map(|n| n.children).filter(|id| Table.at(fronts, id).is_some())
+  homeless = dirty.filter(|v| Table.at(g.homes, Table.at(g.variables, v).tile) == NONE)
+  top = removed.flat_map(|n| variables_of(g, n.pivots)).append(homeless)
+  locals = top.enumerate().fold(
+    Table.repeat(NONE, g.count),
+    |t, (i, v)| Table.set(t, v, i),
+  )
+  numbers = distinct(top.flat_map(|v| Table.at(g.touching, v)), g.factor_count)
+  parts = numbers.map(|f| held(g.factors, f))
+  members = parts.map(
+    |h| h.members.map(|v| {
+      local = Table.at(locals, v)
+      if local == NONE { Outside(Table.at(g.variables, v).size) } else { Inside(local) }
+    }),
+  )
+  hung = orphans.map(|id| (id, node(fronts, id)))
+  ties = hung.map(|(_, n)| variables_of(g, n.below).map(|v| Table.at(locals, v)))
+  top_entries = top.map(|v| Table.at(g.variables, v))
+  structure = Structure.analyze_part(
+    top_entries.map(|e| e.size),
+    members,
+    ties,
+    last.map(|v| Table.at(locals, v)),
+  )
+  # The tile at each place of the new order, and the place of each tile.
+  pairs = structure.places.zip(top_entries.flat_map(tiles_of))
+  tiles = pairs.fold(Table.repeat(NONE, pairs.length()), |t, (p, tile)| Table.set(t, p, tile))
+  places = pairs.fold(Table.repeat(NONE, g.tiles), |t, (p, tile)| Table.set(t, tile, p))
+  waiting = hung.fold(Table.repeat([], pairs.length()), |t, (id, n)| {
+    own = n.below.map(|tile| Table.at(places, tile))
+    remainder = Elimination.rearranged(n.remainder, own)
+    Table.push(t, own.fold(pairs.length(), |a, b| Int.min(a, b)), Hung(id:, remainder:))
+  })
+  tree = built(
+    structure.fronts,
+    Array.from_list(parts.map(|h| h.quadratic)),
+    tiles,
+    waiting,
+    fronts,
+    g.homes,
+    g.parents,
+    [],
+  ) match {
+    Built(t)    -> t
+    Loose(tile) -> fail Open(key: Table.at(g.variables, Table.at(g.owners, tile)).key)
+  }
+  (changes, far) = substituted(tree.fresh, tree.fronts, g)
+  Incremental(changes:, far:, homes: tree.homes, fronts: tree.fronts, parents: tree.parents, ..g)
+}
+
+fn node(fronts: Array[Array[Option[Node]]], id: Int) -> Node {
+  Table.at(fronts, id) match {
+    Some(n) -> n
+    None    -> panic("Incremental: there is no front #{id}")
+  }
+}
+
+fn variables_of[S](g: Incremental[S], tiles: List[Int]) -> List[Int] {
+  tiles.filter_map(|t| {
+    v = Table.at(g.owners, t)
+    if Table.at(g.variables, v).tile == t { Some(v) } else { None }
+  })
+}
+
+# Takes away the fronts `ids` and all above them.
+fn lifted(
+  ids: List[Int],
+  parents: Array[Array[Int]],
+  fronts: Array[Array[Option[Node]]],
+  removed: List[Node],
+) -> (List[Node], Array[Array[Option[Node]]]) {
+  ids match {
+    [] -> (removed, fronts)
+    [id, ..rest] -> if id == NONE {
+      lifted(rest, parents, fronts, removed)
+    } else {
+      Table.at(fronts, id) match {
+        # All above it are away too.
+        None -> lifted(rest, parents, fronts, removed)
+        Some(n) -> lifted(
+          [Table.at(parents, id), ..rest],
+          parents,
+          Table.set(fronts, id, None),
+          [n, ..removed],
+        )
+      }
+    }
+  }
+}
+
+# A front that is to be added into the front that eliminates its first row.
+type Hung(id: Int, remainder: Remainder)
+
+# The new fronts are listed in `fresh` with the parents before the children.
+type Tree(
+  fronts: Array[Array[Option[Node]]],
+  homes: Array[Array[Int]],
+  parents: Array[Array[Int]],
+  fresh: List[Int],
+)
+
+enum Building {
+  Built(Tree)
+  # This tile has no value.
+  Loose(Int)
+}
+
+# `waiting` lists the children of the fronts to come, at the place of their first row.
+fn built(
+  shapes: List[Front],
+  parts: Array[Quadratic],
+  tiles: Array[Array[Int]],
+  waiting: Array[Array[List[Hung]]],
+  fronts: Array[Array[Option[Node]]],
+  homes: Array[Array[Int]],
+  parents: Array[Array[Int]],
+  fresh: List[Int],
+) -> Building {
+  shapes match {
+    [] -> Built(Tree(fronts:, homes:, parents:, fresh:))
+    [shape, ..rest] -> {
+      size = shape.pivots.length()
+      own = shape.rows.take(size)
+      others = shape.rows.drop(size)
+      children = own.flat_map(|p| Table.at(waiting, p))
+      filled = Elimination.fill_front(shape, parts)
+      Elimination.eliminate_front(shape, filled, children.map(|c| c.remainder)) match {
+        Stopped(place) -> Loose(Table.at(tiles, place))
+        Reduced(rows, remainder) -> {
+          pivots = own.map(|p| Table.at(tiles, p))
+          id = pivots.fold(NONE, |_, t| t)
+          new = Node(
+            pivots:,
+            below: others.map(|p| Table.at(tiles, p)),
+            children: children.map(|c| c.id),
+            rows:,
+            remainder:,
+          )
+          waiting1 = others match {
+            [first, ..] -> Table.push(waiting, first, Hung(id:, remainder:))
+            []          -> waiting
+          }
+          built(
+            rest,
+            parts,
+            tiles,
+            waiting1,
+            Table.set(fronts, id, Some(new)),
+            pivots.fold(homes, |t, tile| Table.set(t, tile, id)),
+            children.fold(Table.set(parents, id, NONE), |t, c| Table.set(t, c.id, id)),
+            [id, ..fresh],
+          )
+        }
+      }
+    }
+  }
+}
+
+# The changes.
+
+# Finds the changes in the fronts `fresh`, and in those that hang below and depend on something that
+# changed. Also gives the variables whose change is over the limit now.
+fn substituted[S](
+  fresh: List[Int],
+  fronts: Array[Array[Option[Node]]],
+  g: Incremental[S],
+) -> (Array[Array[Vec3[Float]]], List[Int]) {
+  (changes, moved, tiles) = fresh.fold(
+    (g.changes, Table.repeat(False, g.tiles), []),
+    |(changes, moved, tiles), id| {
+      n = node(fronts, id)
+      stepped(n, solved(n, changes), 0.0, changes, moved, tiles)
+    },
+  )
+  # A child that is new itself is done already.
+  is_fresh = fresh.fold(Table.repeat(False, g.tiles), |t, id| Table.set(t, id, True))
+  hung = fresh.flat_map(|id| node(fronts, id).children).filter(|id| !Table.at(is_fresh, id))
+  (changes1, tiles1) = carried(hung, fronts, g.limits.update, changes, moved, tiles)
+  far = tiles1.filter(|t| largest(Table.at(changes1, t)) > g.limits.relinearize)
+  (changes1, distinct(far.map(|t| Table.at(g.owners, t)), g.count))
+}
+
+# The changes of the pivots of a front. The system has the changes with the opposite sign.
+fn solved(n: Node, changes: Array[Array[Vec3[Float]]]) -> List[Vec3[Float]] {
+  below = n.below.map(|t| Table.at(changes, t).neg())
+  Elimination.substitute_front(n.rows, below).map(|x| x.neg())
+}
+
+fn carried(
+  pending: List[Int],
+  fronts: Array[Array[Option[Node]]],
+  limit: Float,
+  changes: Array[Array[Vec3[Float]]],
+  moved: Array[Array[Bool]],
+  tiles: List[Int],
+) -> (Array[Array[Vec3[Float]]], List[Int]) {
+  pending match {
+    [] -> (changes, tiles)
+    [id, ..rest] -> {
+      n = node(fronts, id)
+      if n.below.any(|t| Table.at(moved, t)) {
+        (changes1, moved1, tiles1) = stepped(n, solved(n, changes), limit, changes, moved, tiles)
+        carried(n.children.append(rest), fronts, limit, changes1, moved1, tiles1)
+      } else {
+        carried(rest, fronts, limit, changes, moved, tiles)
+      }
+    }
+  }
+}
+
+# Writes the changes of the pivots, unless all of them are within `limit` of what they were. What is
+# not carried on to the children is not written either, or small steps would add up unseen.
+fn stepped(
+  n: Node,
+  values: List[Vec3[Float]],
+  limit: Float,
+  changes: Array[Array[Vec3[Float]]],
+  moved: Array[Array[Bool]],
+  tiles: List[Int],
+) -> (Array[Array[Vec3[Float]]], Array[Array[Bool]], List[Int]) {
+  pairs = n.pivots.zip(values)
+  if pairs.all(|(t, x)| largest(x.sub(Table.at(changes, t))) <= limit) {
+    (changes, moved, tiles)
+  } else {
+    (
+      pairs.fold(changes, |t, (tile, x)| Table.set(t, tile, x)),
+      n.pivots.fold(moved, |t, tile| Table.set(t, tile, True)),
+      n.pivots.append(tiles),
+    )
+  }
+}
+
+fn largest(v: Vec3[Float]) -> Float {
+  Float.max(Float.abs(v.x), Float.max(Float.abs(v.y), Float.abs(v.z)))
+}
+
+# Covariances.
+
+## The covariance of the changes of `keys` together, in the order given. The changes are those of
+## `Variable.moved` at the point where the factors were last replaced by quadratic functions, which
+## is within `Limits.relinearize` of the estimate.
+pub fn covariance[S](graph: Incremental[S], keys: List[Key]) -> Matrix[Float] {
+  entries = keys.map(|k| Table.at(graph.variables, number(graph.kinds, k)))
+  columns = entries.flat_map(tiles_of).map(|t| column(graph, t))
+  blocks = Array.from_list(columns.map(|a| Array.from_list(columns.map(|b| product(a, b, ZERO)))))
+  # The elements that were filled up to a multiple of three are left out.
+  elements = Array.from_list(numbers_of(entries, 0))
+  n = elements.size()
+  Matrix.tabulate(n, n, |i, j| {
+    (a, b) = (elements.get(i).or(0), elements.get(j).or(0))
+    blocks.get(a / 3).and_then(|row| row.get(b / 3)) match {
+      Some(m) -> element(m, a % 3, b % 3)
+      None    -> panic("Incremental.covariance: there is no block")
+    }
+  })
+}
+
+fn numbers_of(entries: List[Entry], first: Int) -> List[Int] {
+  entries match {
+    [] -> []
+    [e, ..rest] -> {
+      List.range(first, first + e.key.dimension).append(numbers_of(rest, first + 3 * e.size))
+    }
+  }
+}
+
+fn element(m: Mat3[Float], row: Int, column: Int) -> Float {
+  v = row match {
+    0 -> Vec3(x: m.m00, y: m.m01, z: m.m02)
+    1 -> Vec3(x: m.m10, y: m.m11, z: m.m12)
+    _ -> Vec3(x: m.m20, y: m.m21, z: m.m22)
+  }
+  column match {
+    0 -> v.x
+    1 -> v.y
+    _ -> v.z
+  }
+}
+
+# The part of a column of `inverse(L)` in one front, as its transposed tiles from the last pivot to
+# the first.
+type Piece(front: Int, tiles: Tiles)
+
+# The column of a tile. It is 0 outside of the fronts from that of the tile up to the root, which
+# comes first in the result.
+fn column[S](g: Incremental[S], tile: Int) -> List[Piece] {
+  id = Table.at(g.homes, tile)
+  if id == NONE {
+    panic("Incremental.covariance: the variable is not solved yet")
+  }
+  climbed(g, id, [(tile, Mat3.identity())], [])
+}
+
+# `right` lists the tiles that are not 0 of what is left of the right side.
+fn climbed[S](
+  g: Incremental[S],
+  id: Int,
+  right: List[(Int, Mat3[Float])],
+  done: List[Piece],
+) -> List[Piece] {
+  if id == NONE {
+    done
+  } else {
+    n = node(g.fronts, id)
+    at = |t: Int| right.find(|(tile, _)| tile == t).map(|(_, m)| m).or(ZERO)
+    (own, below) = Elimination.descend_front(n.rows, n.pivots.map(at), n.below.map(at))
+    climbed(g, Table.at(g.parents, id), n.below.zip(below), [Piece(front: id, tiles: own), ..done])
+  }
+}
+
+# The fronts that two columns share are the first ones.
+fn product(a: List[Piece], b: List[Piece], acc: Mat3[Float]) -> Mat3[Float] {
+  (a, b) match {
+    ([x, ..a1], [y, ..b1]) where x.front == y.front -> {
+      product(a1, b1, acc.sub(Tile.subtract_products(ZERO, x.tiles, y.tiles)))
+    }
+    _ -> acc
+  }
+}

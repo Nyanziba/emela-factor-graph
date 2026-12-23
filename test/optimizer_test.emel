@@ -127,6 +127,9 @@ impl World: State {
     (points, rest1) = self.points.moved_by(rest)
     (World(poses:, points:), rest1)
   }
+  fn moved_at(self, changes) {
+    World(poses: self.poses.moved_at(changes), points: self.points.moved_at(changes))
+  }
 }
 
 fn moved_pose(p: Se2[Float], delta: List[Dual[Float]]) -> Se2[Dual[Float]] {

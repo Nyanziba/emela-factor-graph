@@ -37,15 +37,36 @@ pub type Front(pivots: List[Pivot], rows: List[Int], children: Int)
 pub type Structure(fronts: List[Front], places: List[Int])
   derive Eq, Show
 
+## A variable of a factor, as a part of a graph sees it.
+pub enum Member {
+  ## A variable of the part, by its number.
+  Inside(Int)
+  ## A variable of so many tiles that is not in the part. Its tiles are left out.
+  Outside(Int)
+}
+  derive Eq, Show
+
 ## The structure for variables of `sizes` tiles, and factors that touch the variables listed in
 ## `cliques`. A factor gives the lower triangle of its own matrix row after row, and its own vector,
 ## with the tiles of its variables in the order listed.
 pub fn analyze(sizes: List[Int], cliques: List[List[Int]]) -> Structure {
+  analyze_part(sizes, cliques.map(|clique| clique.map(|v| Inside(v))), [], [])
+}
+
+## The structure for a part of a graph. The variables in each of `ties` are tied to each other by
+## something that is not a factor. Those in `last` are eliminated after all others.
+pub fn analyze_part(
+  sizes: List[Int],
+  cliques: List[List[Member]],
+  ties: List[List[Int]],
+  last: List[Int],
+) -> Structure {
   sizes1 = Array.from_list(sizes)
-  steps = Ordering.minimum_degree(sizes1, cliques)
+  tied = cliques.map(|clique| clique.flat_map(inside)).append(ties)
+  steps = Ordering.minimum_degree(sizes1, tied, last)
   groups = grouped(sizes1, steps)
   starts = started(groups.flat_map(|g| g.members), sizes1, 0, Table.repeat(0, sizes1.size()))
-  places = cliques.map(|clique| clique.flat_map(|v| tiles_of(sizes1, starts, v)))
+  places = cliques.map(|clique| clique.flat_map(|m| places_of(sizes1, starts, m)))
   total = sizes.fold(0, |a, b| a + b)
   slots = slots_of(places, 0, Table.repeat([], total))
   loads = loads_of(places, 0, Table.repeat([], total))
@@ -53,6 +74,23 @@ pub fn analyze(sizes: List[Int], cliques: List[List[Int]]) -> Structure {
     fronts: fronts_from(groups, sizes1, starts, 0, slots, loads, []),
     places: List.range(0, sizes1.size()).flat_map(|v| tiles_of(sizes1, starts, v)),
   )
+}
+
+fn inside(member: Member) -> List[Int] {
+  member match {
+    Inside(v)  -> [v]
+    Outside(_) -> []
+  }
+}
+
+# The place of a tile that is not in the part.
+const NOWHERE = -1
+
+fn places_of(sizes: Array[Int], starts: Array[Array[Int]], member: Member) -> List[Int] {
+  member match {
+    Inside(v)      -> tiles_of(sizes, starts, v)
+    Outside(count) -> List.range(0, count).map(|_| NOWHERE)
+  }
 }
 
 fn tiles_of(sizes: Array[Int], starts: Array[Array[Int]], variable: Int) -> List[Int] {
@@ -223,10 +261,14 @@ fn row_of_slots(
     [column, ..rest] -> {
       turned = row < column
       part = Part(factor:, index:, turned:)
-      slots1 = if turned {
-        Table.push(slots, row, Slot(row: column, part:))
+      slots1 = if row == NOWHERE || column == NOWHERE {
+        slots
       } else {
-        Table.push(slots, column, Slot(row:, part:))
+        if turned {
+          Table.push(slots, row, Slot(row: column, part:))
+        } else {
+          Table.push(slots, column, Slot(row:, part:))
+        }
       }
       row_of_slots(row, rest, factor, index + 1, slots1)
     }
@@ -254,7 +296,11 @@ fn row_of_loads(
   places match {
     [] -> loads
     [place, ..rest] -> {
-      loads1 = Table.push(loads, place, Part(factor:, index:, turned: False))
+      loads1 = if place == NOWHERE {
+        loads
+      } else {
+        Table.push(loads, place, Part(factor:, index:, turned: False))
+      }
       row_of_loads(rest, factor, index + 1, loads1)
     }
   }

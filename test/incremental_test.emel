@@ -1,0 +1,356 @@
+import Elimination
+import Elimination.{Solved, Undetermined}
+import Factor
+import Factor.{Factor}
+import Incremental
+import Incremental.{DEFAULT_LIMITS, Incremental, Limits}
+import Lie.Se2
+import Lie.Se2.{Se2}
+import Linalg.Cholesky
+import Linalg.Mat3
+import Linalg.Matrix
+import Linalg.Matrix.{Matrix}
+import Linalg.Vec2.{Vec2}
+import Linalg.Vec3.{Vec3}
+import Linalg.Vector
+import Math
+import Optimizer
+import Optimizer.{DEFAULT_OPTIONS, Open}
+import Planar
+import Quadratic
+import Quadratic.{Quadratic}
+import Structure
+import Variables
+import Variables.{Both, Key, State, Variables}
+
+# What one update adds: poses, points, and factors.
+type Growth(
+  poses: List[Se2[Float]],
+  points: List[Vec2[Float]],
+  factors: List[Factor[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]]],
+)
+
+fn nothing() -> Both[Variables[Se2[Float]], Variables[Vec2[Float]]] {
+  Both(first: Variables.of_kind(0, []), second: Variables.of_kind(1, []))
+}
+
+fn grown(
+  state: Both[Variables[Se2[Float]], Variables[Vec2[Float]]],
+  g: Growth,
+) -> Both[Variables[Se2[Float]], Variables[Vec2[Float]]] {
+  Both(first: state.first.added(g.poses), second: state.second.added(g.points))
+}
+
+fn poses_of(s: Both[Variables[Se2[Float]], Variables[Vec2[Float]]]) -> Variables[Se2[Float]] {
+  s.first
+}
+
+fn pose(index: Int) -> Key {
+  Key(kind: 0, index:, dimension: 3)
+}
+
+fn point(index: Int) -> Key {
+  Key(kind: 1, index:, dimension: 2)
+}
+
+fn random(seed: Int) -> Float {
+  a = Int.bit_and(seed * 1103515245 + 12345, 2147483647)
+  b = Int.bit_and(Int.bit_xor(a, Int.shift_right(a, 11)) * 69069 + 1, 2147483647)
+  Float.from_int(b % 2001 - 1000) / 1000.0
+}
+
+fn random_below(seed: Int, n: Int) -> Int {
+  Int.abs(Float.round(random(seed) * 1000.0)) % n
+}
+
+fn noise(seed: Int, size: Float) -> Se2[Float] {
+  Se2.from_xy_angle(
+    size * random(seed * 31 + 1),
+    size * random(seed * 31 + 2),
+    size * random(seed * 31 + 3),
+  )
+}
+
+fn prior(k: Int, p: Se2[Float]) -> Factor[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]] {
+  Planar.prior(poses_of, pose(k), p, Mat3.identity().scale(10.0))
+}
+
+fn between(
+  a: Int,
+  b: Int,
+  measured: Se2[Float],
+) -> Factor[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]] {
+  Planar.between(poses_of, pose(a), pose(b), measured, Mat3.identity().scale(50.0))
+}
+
+# The point was seen at `measured` from the pose. The angle of the pose is taken as known.
+fn sighting(
+  a: Int,
+  j: Int,
+  measured: Vec2[Float],
+) -> Factor[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]] {
+  Factor.from_jacobians([pose(a), point(j)], Matrix.identity(2).scale(20.0), |s: Both[Variables[Se2[Float]], Variables[Vec2[Float]]]| {
+    t = s.first.at(pose(a)).translation()
+    p = s.second.at(point(j))
+    r = Vector.from_list([p.x - t.x - measured.x, p.y - t.y - measured.y])
+    angle = s.first.at(pose(a)).angle()
+    (c, d) = (Math.cos(angle), Math.sin(angle))
+    (r, [Matrix.from_rows([[-c, d, 0.0], [-d, -c, 0.0]]), Matrix.identity(2)])
+  })
+}
+
+fn truth(k: Int) -> Se2[Float] {
+  angle = 0.4 * Float.from_int(k)
+  Se2.from_xy_angle(3.0 * Math.cos(angle), 3.0 * Math.sin(angle), angle)
+}
+
+fn place(j: Int) -> Vec2[Float] {
+  Vec2(x: 5.0 * random(j * 77 + 5), y: 5.0 * random(j * 77 + 6))
+}
+
+fn measured(a: Int, b: Int, size: Float) -> Se2[Float] {
+  truth(a).between(truth(b)).compose(noise(a * 97 + b, size))
+}
+
+fn seen(a: Int, j: Int) -> Vec2[Float] {
+  place(j).sub(truth(a).translation()).add(noise(a * 13 + j, 0.02).translation())
+}
+
+# A walk in circles that sees points, and now and then an old pose. Some updates add nothing.
+fn walk(count: Int, size: Float) -> List[Growth] {
+  List.range(0, count).map(|k| {
+    here = [truth(k).compose(noise(k + 1000, size))]
+    step = if k == 0 { [prior(0, truth(0))] } else { [between(k - 1, k, measured(k - 1, k, size))] }
+    closing = if k % 3 == 2 {
+      old = random_below(k * 7, k - 1)
+      [between(old, k, measured(old, k, size))]
+    } else {
+      []
+    }
+    (points, sightings) = if k % 4 == 0 {
+      ([place(k / 4).add(noise(k + 500, size).translation())], [sighting(k, k / 4, seen(k, k / 4))])
+    } else {
+      ([], [sighting(k, random_below(k * 5, k / 4 + 1), seen(k, random_below(k * 5, k / 4 + 1)))])
+    }
+    Growth(poses: here, points:, factors: step.append(closing).append(sightings))
+  }).enumerate().flat_map(|(k, g)| {
+    if k % 5 == 4 { [g, Growth(poses: [], points: [], factors: [])] } else { [g] }
+  })
+}
+
+# Two walks that know nothing of each other until the last update but one.
+fn two_walks() -> List[Growth] {
+  even = |k: Int| if k < 2 { prior(k, truth(k)) } else { between(k - 2, k, measured(k - 2, k, 0.05)) }
+  steps = List.range(0, 24).map(
+    |k| Growth(poses: [truth(k).compose(noise(k, 0.05))], points: [], factors: [even(k)]),
+  )
+  joined = Growth(poses: [], points: [], factors: [between(5, 16, measured(5, 16, 0.05))])
+  across = Growth(poses: [], points: [], factors: [
+    between(2, 9, measured(2, 9, 0.05)),
+    between(20, 0, measured(20, 0, 0.05)),
+  ])
+  steps.append([joined, across])
+}
+
+# Everything at once, then more factors between what is there.
+fn at_once() -> List[Growth] {
+  all = walk(40, 0.05)
+  [
+    Growth(
+      poses: all.flat_map(|g| g.poses),
+      points: all.flat_map(|g| g.points),
+      factors: all.flat_map(|g| g.factors),
+    ),
+    Growth(poses: [], points: [], factors: [between(3, 30, measured(3, 30, 0.05))]),
+    Growth(poses: [], points: [], factors: [sighting(39, 0, seen(39, 0))]),
+  ]
+}
+
+fn update(
+  graph: Incremental[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]],
+  g: Growth,
+) -> Incremental[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]] {
+  Incremental.update(graph, |s| grown(s, g), g.factors) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+# One iteration of the Gauss-Newton method on the whole graph.
+fn iterated(
+  state: Both[Variables[Se2[Float]], Variables[Vec2[Float]]],
+  factors: List[Factor[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]]],
+) -> Both[Variables[Se2[Float]], Variables[Vec2[Float]]] {
+  poses = state.first.size()
+  sizes = List.range(0, poses + state.second.size()).map(|_| 1)
+  structure = Structure.analyze(
+    sizes,
+    factors.map(|f| f.keys.map(|k| if k.kind == 0 { k.index } else { poses + k.index })),
+  )
+  Elimination.solve(
+    Elimination.fill(structure, factors.map(|f| (f.linearize)(state))),
+    0.0,
+  ) match {
+    Solved(x) -> {
+      (moved, _) = state.moved_by(x.map(|v| v.neg()))
+      moved
+    }
+    Undetermined(t) -> panic("tile #{t} is open")
+  }
+}
+
+fn difference(
+  a: Both[Variables[Se2[Float]], Variables[Vec2[Float]]],
+  b: Both[Variables[Se2[Float]], Variables[Vec2[Float]]],
+) -> Float {
+  assert a.first.size() == b.first.size()
+  assert a.second.size() == b.second.size()
+  poses = a.first.to_list().zip(b.first.to_list()).map(|(p, q)| p.local(q).norm())
+  points = a.second.to_list().zip(b.second.to_list()).map(|(p, q)| p.sub(q).norm())
+  poses.append(points).fold(0.0, |x, y| Float.max(x, y))
+}
+
+fn all_walks() -> List[List[Growth]] {
+  [walk(60, 0.05), two_walks(), at_once()]
+}
+
+# The tree alone: the factors are replaced only once, at the first values.
+@test
+fn agrees_with_the_whole_system_after_each_update() {
+  all_walks().each(|steps| {
+    limits = Limits(relinearize: 1.0e9, update: 0.0)
+    (_, _, _, worst) = steps.fold((Incremental.empty(nothing(), limits), nothing(), [], 0.0), |acc, g| {
+      (graph, first, factors, worst) = acc
+      graph1 = update(graph, g)
+      first1 = grown(first, g)
+      factors1 = factors.append(g.factors)
+      d = difference(Incremental.estimate(graph1), iterated(first1, factors1))
+      (graph1, first1, factors1, Float.max(worst, d))
+    })
+    assert worst < 1.0e-12
+  })
+}
+
+@test
+fn is_one_iteration_when_the_limits_are_0() {
+  all_walks().each(|steps| {
+    limits = Limits(relinearize: 0.0, update: 0.0)
+    (_, _, _, worst) = steps.fold((Incremental.empty(nothing(), limits), nothing(), [], 0.0), |acc, g| {
+      (graph, state, factors, worst) = acc
+      graph1 = update(graph, g)
+      factors1 = factors.append(g.factors)
+      state1 = iterated(grown(state, g), factors1)
+      d = difference(Incremental.estimate(graph1), state1)
+      (graph1, state1, factors1, Float.max(worst, d))
+    })
+    assert worst < 1.0e-12
+  })
+}
+
+@test
+fn settles_at_the_solution_of_the_whole_graph() {
+  all_walks().each(|steps| {
+    graph = steps.fold(Incremental.empty(nothing(), DEFAULT_LIMITS), update)
+    first = steps.fold(nothing(), grown)
+    whole = Optimizer.optimize(first, steps.flat_map(|g| g.factors), DEFAULT_OPTIONS) escape {
+      Open(key:) -> panic("#{key} is open")
+    }
+    # After the last factors came one iteration at most, and the limits leave out a part of it.
+    assert difference(Incremental.estimate(graph), whole.state) < 0.02
+    assert Incremental.cost(graph) < 1.01 * whole.cost
+    exact = steps.fold(Incremental.empty(nothing(), Limits(relinearize: 0.0, update: 0.0)), update)
+    settled = List.range(0, 6).fold(
+      exact,
+      |g, _| update(g, Growth(poses: [], points: [], factors: [])),
+    )
+    assert difference(Incremental.estimate(settled), whole.state) < 1.0e-6
+    assert Float.abs(Incremental.cost(settled) - whole.cost) < 1.0e-9
+  })
+}
+
+@test
+fn a_failed_update_leaves_the_graph_as_it_was() {
+  steps = walk(20, 0.05)
+  graph = steps.fold(Incremental.empty(nothing(), DEFAULT_LIMITS), update)
+  loose = Growth(poses: [truth(20), truth(21)], points: [], factors: [
+    between(19, 20, measured(19, 20, 0.05)),
+  ])
+  found = |k: Key| Some(k)
+  key = {
+    Incremental.update(graph, |s| grown(s, loose), loose.factors)
+    None
+  } escape {
+    Open(key:) -> found(key)
+  }
+  assert key == Some(pose(21))
+  good = Growth(factors: [between(20, 21, measured(20, 21, 0.05)), ..loose.factors], ..loose)
+  again = steps.append([good]).fold(Incremental.empty(nothing(), DEFAULT_LIMITS), update)
+  assert Incremental.estimate(update(graph, good)) == Incremental.estimate(again)
+}
+
+# The matrix of the whole system, with the poses first and every variable filled up to 3 numbers.
+fn whole_matrix(
+  state: Both[Variables[Se2[Float]], Variables[Vec2[Float]]],
+  factors: List[Factor[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]]],
+) -> Matrix[Float] {
+  poses = state.first.size()
+  n = 3 * (poses + state.second.size())
+  factors.fold(Matrix.tabulate(n, n, |_, _| 0.0), |acc, f| {
+    at = f.keys.map(|k| if k.kind == 0 { k.index } else { poses + k.index })
+    tiles = (f.linearize)(state).tiles
+    lower = at.enumerate().flat_map(|(i, row)| at.take(i + 1).map(|column| (row, column)))
+    lower.zip(tiles).fold(acc, |m, ((row, column), t)| {
+      block = |i: Int, j: Int| element(t.mul_vec(unit(j)), i)
+      Matrix.tabulate(n, n, |i, j| {
+        old = m.get(i, j).or(0.0)
+        if i / 3 == row && j / 3 == column {
+          old + block(i % 3, j % 3)
+        } else {
+          if i / 3 == column && j / 3 == row { old + block(j % 3, i % 3) } else { old }
+        }
+      })
+    })
+  })
+}
+
+fn unit(j: Int) -> Vec3[Float] {
+  e = |i: Int| if i == j { 1.0 } else { 0.0 }
+  Vec3(x: e(0), y: e(1), z: e(2))
+}
+
+fn element(v: Vec3[Float], i: Int) -> Float {
+  if i == 0 { v.x } else { if i == 1 { v.y } else { v.z } }
+}
+
+@test
+fn covariances_agree_with_the_inverse_of_the_whole_matrix() {
+  steps = walk(16, 0.05)
+  graph = steps.fold(Incremental.empty(nothing(), Limits(relinearize: 1.0e9, update: 0.0)), update)
+  state = steps.fold(nothing(), grown)
+  factor = Cholesky.factor(whole_matrix(state, steps.flat_map(|g| g.factors))) match {
+    Some(f) -> f
+    None    -> panic("the matrix of the test is not positive definite")
+  }
+  n = 3 * (state.first.size() + state.second.size())
+  inverse = List.range(0, n).map(
+    |j| factor.solve(Vector.tabulate(n, |i| if i == j { 1.0 } else { 0.0 })),
+  )
+  [
+    [pose(15)],
+    [pose(0)],
+    [point(1)],
+    [pose(3), pose(12)],
+    [pose(12), pose(3)],
+    [point(2), pose(7), point(0)],
+  ].each(|keys| {
+    at = keys.flat_map(|k| {
+      first = if k.kind == 0 { 3 * k.index } else { 3 * (state.first.size() + k.index) }
+      List.range(first, first + k.dimension)
+    })
+    found = Incremental.covariance(graph, keys)
+    assert found.size() == (at.length(), at.length())
+    at.enumerate().each(|(i, row)| at.enumerate().each(|(j, column)| {
+      expected = inverse.get(column).and_then(|v| v.get(row)).or(9.0)
+      assert Float.abs(found.get(i, j).or(-9.0) - expected) < 1.0e-13
+    }))
+  })
+}

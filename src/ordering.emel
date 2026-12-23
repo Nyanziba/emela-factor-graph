@@ -17,9 +17,9 @@ import Table
 pub type Step(variable: Int, neighbors: List[Int], weight: Int)
   derive Eq, Show
 
-## Eliminates the variables `0` to `sizes.size() - 1`. Each of `cliques` lists variables that are
-## tied to each other. The last step comes first in the result.
-pub fn minimum_degree(sizes: Array[Int], cliques: List[List[Int]]) -> List[Step] {
+## Eliminates the variables `0` to `sizes.size() - 1`, and those in `last` after all others. Each of
+## `cliques` lists variables that are tied to each other. The last step comes first in the result.
+pub fn minimum_degree(sizes: Array[Int], cliques: List[List[Int]], last: List[Int]) -> List[Step] {
   n = sizes.size()
   total = sizes.fold(0, |a, b| a + b)
   tied = cliques.fold(Table.repeat([], n), |t, clique| tie(clique, clique, t))
@@ -28,15 +28,18 @@ pub fn minimum_degree(sizes: Array[Int], cliques: List[List[Int]]) -> List[Step]
     Table.repeat(0, n),
     |t, v| Table.set(t, v, weight_of(Table.at(variables, v), sizes, 0)),
   )
+  # No degree is more than `total`, so these buckets come after those of all other variables.
+  delays = last.fold(Table.repeat(0, n), |t, v| Table.set(t, v, total + 1))
   # From the last variable, so that the first one is at the head.
   buckets = List.range(0, n).reverse().fold(
-    Table.repeat([], total + 1),
-    |t, v| Table.push(t, Table.at(degrees, v), v),
+    Table.repeat([], 2 * total + 2),
+    |t, v| Table.push(t, Table.at(delays, v) + Table.at(degrees, v), v),
   )
   steps = eliminate(
     sizes,
+    delays,
     0,
-    total,
+    2 * total + 1,
     total,
     buckets,
     degrees,
@@ -112,8 +115,8 @@ fn size_of(sizes: Array[Int], variable: Int) -> Int {
   }
 }
 
-# `buckets` lists the variables by their degree. No degree is less than `least` or more than `most`.
-# `left` is the weight of the variables that are not eliminated.
+# `buckets` lists the variables by the sum of their degree and their delay in `delays`. No such sum
+# is less than `least` or more than `most`. `left` is the weight of the variables that are not eliminated.
 # A variable is listed once for each degree it has had, and only the present one, in `degrees`,
 # counts. The degree of an eliminated variable is -1.
 #
@@ -122,6 +125,7 @@ fn size_of(sizes: Array[Int], variable: Int) -> Int {
 # weights of the members, and `outside` and `marks` are working space.
 fn eliminate(
   sizes: Array[Int],
+  delays: Array[Array[Int]],
   least: Int,
   most: Int,
   left: Int,
@@ -141,6 +145,7 @@ fn eliminate(
     Table.at(buckets, least) match {
       [] -> eliminate(
         sizes,
+        delays,
         least + 1,
         most,
         left,
@@ -156,9 +161,10 @@ fn eliminate(
       )
       [v, ..rest] -> {
         buckets1 = Table.set(buckets, least, rest)
-        if Table.at(degrees, v) != least {
+        if Table.at(degrees, v) + Table.at(delays, v) != least {
           eliminate(
             sizes,
+            delays,
             least,
             most,
             left,
@@ -188,6 +194,7 @@ fn eliminate(
             weight,
             left1,
             sizes,
+            delays,
             outside2,
             marks2,
             least,
@@ -198,6 +205,7 @@ fn eliminate(
           )
           eliminate(
             sizes,
+            delays,
             least1,
             most,
             left1,
@@ -267,6 +275,7 @@ fn updated(
   weight: Int,
   left: Int,
   sizes: Array[Int],
+  delays: Array[Array[Int]],
   outside: Array[Array[Int]],
   marks: Array[Array[Int]],
   least: Int,
@@ -288,16 +297,18 @@ fn updated(
       # Bounds from above. `seen` counts a variable once for each element that it shares with `u`, so
       # it can be more than all variables that are left.
       degree = Int.min(seen, Int.min(inside + old, left - size))
+      place = degree + Table.at(delays, u)
       updated(
         rest1,
         v,
         weight,
         left,
         sizes,
+        delays,
         outside,
         marks,
-        Int.min(least, degree),
-        if degree == old { buckets } else { Table.push(buckets, degree, u) },
+        Int.min(least, place),
+        if degree == old { buckets } else { Table.push(buckets, place, u) },
         Table.set(degrees, u, degree),
         Table.set(variables, u, near),
         Table.set(elements, u, [v, ..around]),

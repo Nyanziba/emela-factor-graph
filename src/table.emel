@@ -44,3 +44,9 @@ pub fn push[A](t: Array[Array[List[A]]], index: Int, x: A) -> Array[Array[List[A
   xs = at(t, index)
   set(t, index, [x, ..xs])
 }
+
+## The table with room for `size` elements at least. The new ones are `value`.
+pub fn grown[A](t: Array[Array[A]], size: Int, value: A) -> Array[Array[A]] {
+  missing = (size + WIDTH - 1) / WIDTH - t.size()
+  if missing <= 0 { t } else { t.append(repeat(value, missing * WIDTH)) }
+}

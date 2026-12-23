@@ -77,6 +77,9 @@ pub trait State {
   ## The state after the change at the head of `delta`, and what is left of `delta`. Each variable
   ## takes one element for every three dimensions, rounded up.
   fn moved_by(self, delta: List[Vec3[Float]]) -> (Self, List[Vec3[Float]])
+  ## The state after the changes of some variables. Each has one element for every three dimensions,
+  ## rounded up. Those of kinds that the state does not have are left out.
+  fn moved_at(self, changes: List[(Key, List[Vec3[Float]])]) -> Self
 }
 
 ## The variables of one kind.
@@ -86,6 +89,11 @@ pub opaque type Variables[V](kind: Int, items: Array[V])
 ## The variables with the first values `values`. Each kind in a graph has a `kind` of its own.
 pub fn of_kind[V](kind: Int, values: List[V]) -> Variables[V] {
   Variables(kind:, items: Array.from_list(values))
+}
+
+## The variables with `values` after the present ones, which keep their names.
+pub fn added[V](vs: Variables[V], values: List[V]) -> Variables[V] {
+  Variables(items: vs.items.append(Array.from_list(values)), ..vs)
 }
 
 pub fn to_list[V](vs: Variables[V]) -> List[V] {
@@ -127,6 +135,24 @@ impl Variables[V: Variable]: State {
     })
     (Variables(kind: self.kind, items: Array.from_list(items.reverse())), rest)
   }
+  fn moved_at(self, changes) {
+    own = changes.filter(|(key, _)| key.kind == self.kind)
+    Variables(kind: self.kind, items: items_moved_at(self.items, own))
+  }
+}
+
+# On its own, so that only the first change copies the array.
+fn items_moved_at[V: Variable](
+  items: Array[V],
+  changes: List[(Key, List[Vec3[Float]])],
+) -> Array[V] {
+  changes match {
+    [] -> items
+    [(key, delta), ..rest] -> items.get(key.index) match {
+      Some(v) -> items_moved_at(items.set(key.index, v.moved(delta)), rest)
+      None    -> panic("Variables.moved_at was given #{key}, and there are #{items.size()} variables")
+    }
+  }
 }
 
 fn split[A](xs: List[A], count: Int) -> (List[A], List[A]) {
@@ -153,5 +179,8 @@ impl Both[A: State, B: State]: State {
     (first, rest) = self.first.moved_by(delta)
     (second, rest1) = self.second.moved_by(rest)
     (Both(first:, second:), rest1)
+  }
+  fn moved_at(self, changes) {
+    Both(first: self.first.moved_at(changes), second: self.second.moved_at(changes))
   }
 }
