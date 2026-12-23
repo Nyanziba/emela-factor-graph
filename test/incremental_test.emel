@@ -15,7 +15,7 @@ import Linalg.Vec3.{Vec3}
 import Linalg.Vector
 import Math
 import Optimizer
-import Optimizer.{DEFAULT_OPTIONS, Open}
+import Optimizer.{DEFAULT_OPTIONS, Open, Options}
 import Planar
 import Quadratic
 import Quadratic.{Quadratic}
@@ -89,14 +89,18 @@ fn sighting(
   j: Int,
   measured: Vec2[Float],
 ) -> Factor[Both[Variables[Se2[Float]], Variables[Vec2[Float]]]] {
-  Factor.from_jacobians([pose(a), point(j)], Matrix.identity(2).scale(20.0), |s: Both[Variables[Se2[Float]], Variables[Vec2[Float]]]| {
-    t = s.first.at(pose(a)).translation()
-    p = s.second.at(point(j))
-    r = Vector.from_list([p.x - t.x - measured.x, p.y - t.y - measured.y])
-    angle = s.first.at(pose(a)).angle()
-    (c, d) = (Math.cos(angle), Math.sin(angle))
-    (r, [Matrix.from_rows([[-c, d, 0.0], [-d, -c, 0.0]]), Matrix.identity(2)])
-  })
+  Factor.from_jacobians(
+    [pose(a), point(j)],
+    Matrix.identity(2).scale(20.0),
+    |s: Both[Variables[Se2[Float]], Variables[Vec2[Float]]]| {
+      t = s.first.at(pose(a)).translation()
+      p = s.second.at(point(j))
+      r = Vector.from_list([p.x - t.x - measured.x, p.y - t.y - measured.y])
+      angle = s.first.at(pose(a)).angle()
+      (c, d) = (Math.cos(angle), Math.sin(angle))
+      (r, [Matrix.from_rows([[-c, d, 0.0], [-d, -c, 0.0]]), Matrix.identity(2)])
+    },
+  )
 }
 
 fn truth(k: Int) -> Se2[Float] {
@@ -140,15 +144,20 @@ fn walk(count: Int, size: Float) -> List[Growth] {
 
 # Two walks that know nothing of each other until the last update but one.
 fn two_walks() -> List[Growth] {
-  even = |k: Int| if k < 2 { prior(k, truth(k)) } else { between(k - 2, k, measured(k - 2, k, 0.05)) }
+  even = |k: Int| if k < 2 {
+    prior(k, truth(k))
+  } else {
+    between(k - 2, k, measured(k - 2, k, 0.05))
+  }
   steps = List.range(0, 24).map(
     |k| Growth(poses: [truth(k).compose(noise(k, 0.05))], points: [], factors: [even(k)]),
   )
   joined = Growth(poses: [], points: [], factors: [between(5, 16, measured(5, 16, 0.05))])
-  across = Growth(poses: [], points: [], factors: [
-    between(2, 9, measured(2, 9, 0.05)),
-    between(20, 0, measured(20, 0, 0.05)),
-  ])
+  across = Growth(
+    poses: [],
+    points: [],
+    factors: [between(2, 9, measured(2, 9, 0.05)), between(20, 0, measured(20, 0, 0.05))],
+  )
   steps.append([joined, across])
 }
 
@@ -186,12 +195,9 @@ fn iterated(
     sizes,
     factors.map(|f| f.keys.map(|k| if k.kind == 0 { k.index } else { poses + k.index })),
   )
-  Elimination.solve(
-    Elimination.fill(structure, factors.map(|f| (f.linearize)(state))),
-    0.0,
-  ) match {
+  Elimination.solve(Elimination.fill(structure, factors.map(|f| (f.linearize)(state))), 0.0) match {
     Solved(x) -> {
-      (moved, _) = state.moved_by(x.map(|v| v.neg()))
+      (moved, _) = state.moved_by(x)
       moved
     }
     Undetermined(t) -> panic("tile #{t} is open")
@@ -218,14 +224,17 @@ fn all_walks() -> List[List[Growth]] {
 fn agrees_with_the_whole_system_after_each_update() {
   all_walks().each(|steps| {
     limits = Limits(relinearize: 1.0e9, update: 0.0)
-    (_, _, _, worst) = steps.fold((Incremental.empty(nothing(), limits), nothing(), [], 0.0), |acc, g| {
-      (graph, first, factors, worst) = acc
-      graph1 = update(graph, g)
-      first1 = grown(first, g)
-      factors1 = factors.append(g.factors)
-      d = difference(Incremental.estimate(graph1), iterated(first1, factors1))
-      (graph1, first1, factors1, Float.max(worst, d))
-    })
+    (_, _, _, worst) = steps.fold(
+      (Incremental.empty(nothing(), limits), nothing(), [], 0.0),
+      |acc, g| {
+        (graph, first, factors, worst) = acc
+        graph1 = update(graph, g)
+        first1 = grown(first, g)
+        factors1 = factors.append(g.factors)
+        d = difference(Incremental.estimate(graph1), iterated(first1, factors1))
+        (graph1, first1, factors1, Float.max(worst, d))
+      },
+    )
     assert worst < 1.0e-12
   })
 }
@@ -234,14 +243,17 @@ fn agrees_with_the_whole_system_after_each_update() {
 fn is_one_iteration_when_the_limits_are_0() {
   all_walks().each(|steps| {
     limits = Limits(relinearize: 0.0, update: 0.0)
-    (_, _, _, worst) = steps.fold((Incremental.empty(nothing(), limits), nothing(), [], 0.0), |acc, g| {
-      (graph, state, factors, worst) = acc
-      graph1 = update(graph, g)
-      factors1 = factors.append(g.factors)
-      state1 = iterated(grown(state, g), factors1)
-      d = difference(Incremental.estimate(graph1), state1)
-      (graph1, state1, factors1, Float.max(worst, d))
-    })
+    (_, _, _, worst) = steps.fold(
+      (Incremental.empty(nothing(), limits), nothing(), [], 0.0),
+      |acc, g| {
+        (graph, state, factors, worst) = acc
+        graph1 = update(graph, g)
+        factors1 = factors.append(g.factors)
+        state1 = iterated(grown(state, g), factors1)
+        d = difference(Incremental.estimate(graph1), state1)
+        (graph1, state1, factors1, Float.max(worst, d))
+      },
+    )
     assert worst < 1.0e-12
   })
 }
@@ -249,17 +261,19 @@ fn is_one_iteration_when_the_limits_are_0() {
 @test
 fn settles_at_the_solution_of_the_whole_graph() {
   all_walks().each(|steps| {
-    graph = steps.fold(Incremental.empty(nothing(), DEFAULT_LIMITS), update)
+    # The last factors get one iteration more.
+    steps1 = steps.append([Growth(poses: [], points: [], factors: [])])
+    graph = steps1.fold(Incremental.empty(nothing(), DEFAULT_LIMITS), update)
     first = steps.fold(nothing(), grown)
-    whole = Optimizer.optimize(first, steps.flat_map(|g| g.factors), DEFAULT_OPTIONS) escape {
+    options = Options(tolerance: 1.0e-12, ..DEFAULT_OPTIONS)
+    whole = Optimizer.optimize(first, steps.flat_map(|g| g.factors), options) escape {
       Open(key:) -> panic("#{key} is open")
     }
-    # After the last factors came one iteration at most, and the limits leave out a part of it.
+    # The limits leave out this much.
     assert difference(Incremental.estimate(graph), whole.state) < 0.02
     assert Incremental.cost(graph) < 1.01 * whole.cost
-    exact = steps.fold(Incremental.empty(nothing(), Limits(relinearize: 0.0, update: 0.0)), update)
     settled = List.range(0, 6).fold(
-      exact,
+      Incremental.with_limits(graph, Limits(relinearize: 0.0, update: 0.0)),
       |g, _| update(g, Growth(poses: [], points: [], factors: [])),
     )
     assert difference(Incremental.estimate(settled), whole.state) < 1.0e-6
@@ -268,12 +282,24 @@ fn settles_at_the_solution_of_the_whole_graph() {
 }
 
 @test
+fn gives_the_estimate_of_some_variables() {
+  graph = walk(20, 0.05).fold(Incremental.empty(nothing(), DEFAULT_LIMITS), update)
+  all = Incremental.estimate(graph)
+  some = Incremental.estimate_of(graph, [pose(19), point(2), pose(4)])
+  assert some.first.at(pose(19)) == all.first.at(pose(19))
+  assert some.first.at(pose(4)) == all.first.at(pose(4))
+  assert some.second.at(point(2)) == all.second.at(point(2))
+}
+
+@test
 fn a_failed_update_leaves_the_graph_as_it_was() {
   steps = walk(20, 0.05)
   graph = steps.fold(Incremental.empty(nothing(), DEFAULT_LIMITS), update)
-  loose = Growth(poses: [truth(20), truth(21)], points: [], factors: [
-    between(19, 20, measured(19, 20, 0.05)),
-  ])
+  loose = Growth(
+    poses: [truth(20), truth(21)],
+    points: [],
+    factors: [between(19, 20, measured(19, 20, 0.05))],
+  )
   found = |k: Key| Some(k)
   key = {
     Incremental.update(graph, |s| grown(s, loose), loose.factors)
@@ -348,9 +374,11 @@ fn covariances_agree_with_the_inverse_of_the_whole_matrix() {
     })
     found = Incremental.covariance(graph, keys)
     assert found.size() == (at.length(), at.length())
-    at.enumerate().each(|(i, row)| at.enumerate().each(|(j, column)| {
-      expected = inverse.get(column).and_then(|v| v.get(row)).or(9.0)
-      assert Float.abs(found.get(i, j).or(-9.0) - expected) < 1.0e-13
-    }))
+    at.enumerate().each(
+      |(i, row)| at.enumerate().each(|(j, column)| {
+        expected = inverse.get(column).and_then(|v| v.get(row)).or(9.0)
+        assert Float.abs(found.get(i, j).or(-9.0) - expected) < 1.0e-13
+      }),
+    )
   })
 }

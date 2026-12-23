@@ -150,7 +150,7 @@ fn items_moved_at[V: Variable](
     [] -> items
     [(key, delta), ..rest] -> items.get(key.index) match {
       Some(v) -> items_moved_at(items.set(key.index, v.moved(delta)), rest)
-      None    -> panic("Variables.moved_at was given #{key}, and there are #{items.size()} variables")
+      None -> panic("Variables.moved_at was given #{key}, and there are #{items.size()} variables")
     }
   }
 }

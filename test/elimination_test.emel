@@ -127,7 +127,7 @@ fn difference(c: Case, damping: Float) -> Float {
     |i| parts.fold(
       0.0,
       |acc, (at, _, v)| at.find_index(|k| k == i) match {
-        Some(p) -> acc + v.get(p).or(0.0)
+        Some(p) -> acc - v.get(p).or(0.0)
         None    -> acc
       },
     ),

@@ -7,7 +7,7 @@
 # graph = Incremental.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
 # # Each time the robot has moved, its next pose and the measurements of it.
 # graph1 = Incremental.update(graph, |poses| Variables.added(poses, [guess]), factors)
-# poses = Incremental.estimate(graph1)
+# last = Incremental.estimate_of(graph1, [key])
 # ```
 #
 # A new factor changes the elimination only from its variables on. So the fronts are kept as a tree
@@ -140,10 +140,22 @@ pub fn update[S: State](
   touched = distinct(fresh.flat_map(|h| h.members), g.count)
   g1 = with_factors(g, fresh)
   # What the factors of the variables that moved touch has to be eliminated again too.
-  around = graph.far.flat_map(|v| Table.at(g1.touching, v)).flat_map(|f| held(g1.factors, f).members)
+  around = graph.far.flat_map(|v| Table.at(g1.touching, v)).flat_map(
+    |f| held(g1.factors, f).members,
+  )
   dirty = touched.append(around).append(List.range(graph.count, g1.count))
   g2 = eliminated_again(g1, distinct(dirty, g1.count), touched)
   g2
+}
+
+## The graph with other limits, from its next update on. With limits of 0, a few updates without
+## anything new lead from an estimate that was good enough on the way to the exact solution.
+pub fn with_limits[S](graph: Incremental[S], limits: Limits) -> Incremental[S] {
+  far = List.range(0, graph.count).filter(|v| {
+    tiles = tiles_of(Table.at(graph.variables, v))
+    tiles.any(|t| largest(Table.at(graph.changes, t)) > limits.relinearize)
+  })
+  Incremental(limits:, far:, ..graph)
 }
 
 ## The present values of all variables.
@@ -151,15 +163,24 @@ pub fn estimate[S: State](graph: Incremental[S]) -> S {
   deltas = graph.base.kinds().flat_map(|k| {
     numbered(graph.kinds, k.id) match {
       Some(own) -> List.range(0, own.count).flat_map(
-        |i| tiles_of(Table.at(graph.variables, Table.at(own.numbers, i))).map(
-          |t| Table.at(graph.changes, t),
-        ),
+        |i| change_of(graph, Table.at(graph.variables, Table.at(own.numbers, i))),
       )
       None -> List.range(0, k.count * Quadratic.tiles_for(k.dimension)).map(|_| ORIGIN)
     }
   })
   (state, _) = graph.base.moved_by(deltas)
   state
+}
+
+## The state with the present values of `keys`. The others have values from an earlier time. This is
+## for the pose that the next one starts from: it moves only these, where `estimate` moves all.
+pub fn estimate_of[S: State](graph: Incremental[S], keys: List[Key]) -> S {
+  entries = keys.map(|k| Table.at(graph.variables, number(graph.kinds, k)))
+  graph.base.moved_at(entries.map(|e| (e.key, change_of(graph, e))))
+}
+
+fn change_of[S](g: Incremental[S], entry: Entry) -> List[Vec3[Float]] {
+  tiles_of(entry).map(|t| Table.at(g.changes, t))
 }
 
 ## The sum of the costs of all factors at the estimate. This looks at every factor.
@@ -192,11 +213,13 @@ fn with_variables[S: State](graph: Incremental[S], base: S) -> Incremental[S] {
       count = g.count + added
       tiles = g.tiles + added * size
       indices = List.range(0, added)
-      entries = indices.map(|i| Entry(
-        key: Key(kind: k.id, index: own.count + i, dimension: k.dimension),
-        tile: g.tiles + i * size,
-        size:,
-      ))
+      entries = indices.map(
+        |i| Entry(
+          key: Key(kind: k.id, index: own.count + i, dimension: k.dimension),
+          tile: g.tiles + i * size,
+          size:,
+        ),
+      )
       blank = Entry(key: Key(kind: 0, index: 0, dimension: 0), tile: 0, size: 0)
       numbers = indices.fold(
         Table.grown(own.numbers, k.count, NONE),
@@ -296,9 +319,7 @@ fn relinearized[S: State](g: Incremental[S]) -> Incremental[S] {
     g
   } else {
     entries = g.far.map(|v| Table.at(g.variables, v))
-    base = g.base.moved_at(
-      entries.map(|e| (e.key, tiles_of(e).map(|t| Table.at(g.changes, t)))),
-    )
+    base = g.base.moved_at(entries.map(|e| (e.key, change_of(g, e))))
     changes = entries.flat_map(tiles_of).fold(g.changes, |t, i| Table.set(t, i, ORIGIN))
     numbers = distinct(g.far.flat_map(|v| Table.at(g.touching, v)), g.factor_count)
     factors = numbers.fold(g.factors, |t, i| {
@@ -313,27 +334,16 @@ fn relinearized[S: State](g: Incremental[S]) -> Incremental[S] {
 
 # Eliminates the variables `dirty` and all that are eliminated after them. Those in `last` come at
 # the end.
-fn eliminated_again[S](
-  g: Incremental[S],
-  dirty: List[Int],
-  last: List[Int],
-) -> Incremental[S] fails Open {
+fn eliminated_again[S](g: Incremental[S], dirty: List[Int], last: List[Int]) -> Incremental[S]
+  fails Open {
   entries = dirty.map(|v| Table.at(g.variables, v))
-  (removed, fronts) = lifted(
-    entries.map(|e| Table.at(g.homes, e.tile)),
-    g.parents,
-    g.fronts,
-    [],
-  )
+  (removed, fronts) = lifted(entries.map(|e| Table.at(g.homes, e.tile)), g.parents, g.fronts, [])
   # A front that was taken away has no variable outside of it above, so what is left of the
   # children are whole subtrees.
   orphans = removed.flat_map(|n| n.children).filter(|id| Table.at(fronts, id).is_some())
   homeless = dirty.filter(|v| Table.at(g.homes, Table.at(g.variables, v).tile) == NONE)
   top = removed.flat_map(|n| variables_of(g, n.pivots)).append(homeless)
-  locals = top.enumerate().fold(
-    Table.repeat(NONE, g.count),
-    |t, (i, v)| Table.set(t, v, i),
-  )
+  locals = top.enumerate().fold(Table.repeat(NONE, g.count), |t, (i, v)| Table.set(t, v, i))
   numbers = distinct(top.flat_map(|v| Table.at(g.touching, v)), g.factor_count)
   parts = numbers.map(|f| held(g.factors, f))
   members = parts.map(
@@ -509,10 +519,8 @@ fn substituted[S](
   (changes1, distinct(far.map(|t| Table.at(g.owners, t)), g.count))
 }
 
-# The changes of the pivots of a front. The system has the changes with the opposite sign.
 fn solved(n: Node, changes: Array[Array[Vec3[Float]]]) -> List[Vec3[Float]] {
-  below = n.below.map(|t| Table.at(changes, t).neg())
-  Elimination.substitute_front(n.rows, below).map(|x| x.neg())
+  Elimination.substitute_front(n.rows, n.below.map(|t| Table.at(changes, t)))
 }
 
 fn carried(
@@ -547,15 +555,45 @@ fn stepped(
   moved: Array[Array[Bool]],
   tiles: List[Int],
 ) -> (Array[Array[Vec3[Float]]], Array[Array[Bool]], List[Int]) {
-  pairs = n.pivots.zip(values)
-  if pairs.all(|(t, x)| largest(x.sub(Table.at(changes, t))) <= limit) {
+  if are_within(limit, n.pivots, values, changes) {
     (changes, moved, tiles)
   } else {
     (
-      pairs.fold(changes, |t, (tile, x)| Table.set(t, tile, x)),
+      written_at(n.pivots, values, changes),
       n.pivots.fold(moved, |t, tile| Table.set(t, tile, True)),
       n.pivots.append(tiles),
     )
+  }
+}
+
+fn are_within(
+  limit: Float,
+  tiles: List[Int],
+  values: List[Vec3[Float]],
+  changes: Array[Array[Vec3[Float]]],
+) -> Bool {
+  tiles match {
+    [] -> True
+    [t, ..rest] -> values match {
+      [x, ..values1] -> {
+        largest(x.sub(Table.at(changes, t))) <= limit && are_within(limit, rest, values1, changes)
+      }
+      [] -> True
+    }
+  }
+}
+
+fn written_at(
+  tiles: List[Int],
+  values: List[Vec3[Float]],
+  changes: Array[Array[Vec3[Float]]],
+) -> Array[Array[Vec3[Float]]] {
+  tiles match {
+    [] -> changes
+    [t, ..rest] -> values match {
+      [x, ..values1] -> written_at(rest, values1, Table.set(changes, t, x))
+      []             -> changes
+    }
   }
 }
 

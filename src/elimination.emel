@@ -100,7 +100,7 @@ fn sum_of_vectors(places: List[Part], parts: Array[Quadratic], acc: Vec3[Float])
     [] -> acc
     [p, ..rest] -> {
       q = part_at(parts, p)
-      sum_of_vectors(rest, parts, acc.add(element(q.vectors, p.index)))
+      sum_of_vectors(rest, parts, acc.sub(element(q.vectors, p.index)))
     }
   }
 }
@@ -124,7 +124,7 @@ fn element[A](xs: List[A], index: Int) -> A {
 type Row(place: Int, left: Tiles, load: Vec3[Float])
 
 # A finished row of `L`. `inverse` is the inverse of its diagonal tile, and `y` its element of the
-# solution of `L * y = b`.
+# solution of `L * y = -g`.
 type Finished(inverse: Mat3[Float], left: Tiles, y: Vec3[Float])
 
 ## A front after its elimination: the rows of its pivots from the last to the first, and the others.
@@ -137,7 +137,8 @@ pub opaque type Remainder(columns: List[Column], loads: List[Placed])
 # An element of a vector.
 type Placed(place: Int, value: Vec3[Float])
 
-## Solves `(H + damping * diagonal(H)) * x = b`.
+## Solves `(H + damping * diagonal(H)) * x = -g`. Without damping, `x` is where the sum of the
+## quadratic functions is least.
 pub fn solve(system: System, damping: Float) -> Outcome {
   eliminate(system.structure.fronts, system.fronts, damping, [], []) match {
     Complete(fronts) -> {
@@ -247,7 +248,7 @@ fn is_increasing(places: List[Int]) -> Bool {
 # A remainder has a tile in every row, so the names of the rows alone tell where its tiles go.
 fn renamed_columns(columns: List[Column], places: List[Int]) -> List[Column] {
   columns match {
-    [] -> []
+    []          -> []
     [c, ..rest] -> [renamed(c, places), ..renamed_columns(rest, places.drop(1))]
   }
 }
@@ -619,10 +620,39 @@ fn substitute_pivots(
 ## The elements of the solution at the pivots of a front, first to last, when `below` holds those in
 ## its other rows.
 pub fn substitute_front(front: Eliminated, below: List[Vec3[Float]]) -> List[Vec3[Float]] {
-  above = front.below.zip(below).map(|(r, value)| Placed(place: r.place, value:))
-  (_, ys) = known_rows(front.below, above, front.pivots.map(|p| p.y), [])
-  (own, _) = substitute_pivots(front.pivots, ys, 0, [], [])
-  own.map(|p| p.value)
+  ys = subtract_rows(front.pivots.map(|p| p.y), front.below, below)
+  substitute_values(front.pivots, ys, [])
+}
+
+fn subtract_rows(
+  ys: List[Vec3[Float]],
+  rows: List[Row],
+  below: List[Vec3[Float]],
+) -> List[Vec3[Float]] {
+  rows match {
+    [] -> ys
+    [r, ..rows1] -> below match {
+      [x, ..below1] -> subtract_rows(subtract_row(ys, r.left, x), rows1, below1)
+      []            -> ys
+    }
+  }
+}
+
+fn substitute_values(
+  pivots: List[Finished],
+  ys: List[Vec3[Float]],
+  own: List[Vec3[Float]],
+) -> List[Vec3[Float]] {
+  pivots match {
+    [] -> own
+    [p, ..pivots1] -> ys match {
+      [y, ..ys1] -> {
+        value = p.inverse.transpose().mul_vec(y)
+        substitute_values(pivots1, subtract_row(ys1, p.left, value), [value, ..own])
+      }
+      [] -> own
+    }
+  }
 }
 
 ## Solves `L * y = b` in the rows of one front, for a `b` that is a column of tiles. `pivots` and

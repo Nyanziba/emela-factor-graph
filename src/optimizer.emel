@@ -124,8 +124,7 @@ fn iterate[S: State](
       }
       Undetermined(_) -> retry(structure, factors, options, next, system, damping)
       Solved(delta) -> {
-        # The system was filled with `g`, and the minimum is where `H * d` is `-g`.
-        (state, _) = best.state.moved_by(delta.map(|d| d.neg()))
+        (state, _) = best.state.moved_by(delta)
         (system1, cost) = linearized(structure, factors, state)
         enough = Float.max(options.tolerance * best.cost, options.least_change)
         if cost <= best.cost {
