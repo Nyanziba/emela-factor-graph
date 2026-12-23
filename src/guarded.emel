@@ -157,9 +157,11 @@ pub fn needs_review[S](map: Guarded[S]) -> Bool {
 ## be in use without a sign. It takes much longer than an update, as it solves the whole graph many
 ## times.
 ##
-## There is no answer if the graph is `Open` on the way to it. Next to a prior that is weaker than the
-## other factors by many orders, this can happen although every update worked. Then a false suspect can
-## stay in use, and `needs_review` is false all the same. A strong prior avoids this.
+## There is no answer if the graph is `Open` on the way to it, which can happen although every update
+## worked. Then a false suspect can stay in use, and `needs_review` is false all the same. One cause is
+## a prior that is weaker than the other factors by many orders. A strong one avoids that. The other is
+## a long way, as a review starts from the trusted factors alone. If these are a nearly straight chain
+## of about 26,000 poses or more, it can happen with a strong prior too.
 pub fn reviewed[S: State](map: Guarded[S]) -> Guarded[S] {
   (hopeless, others) = map.left_out.partition(|c| is_hopeless(c) && !c.supported)
   candidates = others.append(map.chosen)
