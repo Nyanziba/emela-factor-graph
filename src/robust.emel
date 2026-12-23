@@ -28,6 +28,20 @@ pub fn limit_99(dimension: Int) -> Float {
   }
 }
 
+## The cost that 9999 of 10000 good measurements stay under. This is the better limit for `Guarded`,
+## where a good measurement that was turned away can cost more than the false one that came in.
+pub fn limit_9999(dimension: Int) -> Float {
+  dimension match {
+    1 -> 15.136705226623398
+    2 -> 18.420680743952364
+    3 -> 21.107513466160214
+    4 -> 23.512742444990838
+    5 -> 25.744831959055873
+    6 -> 27.856341236013915
+    _ -> panic("Robust.limit_9999 has no limit for #{dimension} numbers")
+  }
+}
+
 ## The factor with the loss of Huber. A cost `s` up to `limit` stays as it is, and a larger one
 ## becomes `2 * sqrt(limit * s) - limit`.
 pub fn huber[S](factor: Factor[S], limit: Float) -> Factor[S] {

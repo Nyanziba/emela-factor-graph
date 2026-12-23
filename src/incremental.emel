@@ -30,7 +30,9 @@ import Linalg.Mat3
 import Linalg.Mat3.{Mat3}
 import Linalg.Matrix
 import Linalg.Matrix.{Matrix}
+import Linalg.Qr
 import Linalg.Vec3.{Vec3}
+import Linalg.Vector
 import Optimizer.{Open}
 import Quadratic
 import Quadratic.{Quadratic}
@@ -601,7 +603,7 @@ fn largest(v: Vec3[Float]) -> Float {
   Float.max(Float.abs(v.x), Float.max(Float.abs(v.y), Float.abs(v.z)))
 }
 
-# Covariances.
+# Covariances, and what follows from them.
 
 ## The covariance of the changes of `keys` together, in the order given. The changes are those of
 ## `Variable.moved` at the point where the factors were last replaced by quadratic functions, which
@@ -622,6 +624,62 @@ pub fn covariance[S](graph: Incremental[S], keys: List[Key]) -> Matrix[Float] {
   })
 }
 
+## How much the least sum of costs would grow if `factors` came in. This costs about as much as the
+## covariance of their variables, and changes nothing. All variables must be in the graph already.
+##
+## A measurement that agrees with the graph adds little, however uncertain the graph is there. One
+## that is false adds much more than its limit; see `Robust.limit_9999`.
+##
+## The number is exact when all residuals are linear and the estimate is the solution. Otherwise it
+## is as good as the quadratic functions of the factors near the estimate: a large one says only
+## that the factors do not fit.
+pub fn increase[S: State](graph: Incremental[S], factors: List[Factor[S]]) -> Float {
+  members = factors.map(|f| f.keys.map(|k| number(graph.kinds, k)))
+  entries = distinct(members.flat_map(|vs| vs), graph.count).map(|v| Table.at(graph.variables, v))
+  state = estimate_of(graph, entries.map(|e| e.key))
+  quadratics = factors.map(|f| (f.linearize)(state))
+  # With the covariance `C`, and with `H` and `g` of the new factors, the least sum is at the change
+  # `-C y`, where `(I + H C) y = g`. This needs no inverse of `C`.
+  (size, places) = entries.fold((0, Table.repeat(NONE, graph.count)), |(n, t), e| {
+    (n + e.size, Table.set(t, Table.at(graph.owners, e.tile), n))
+  })
+  parts = members.zip(quadratics).map(|(vs, q)| {
+    own = vs.flat_map(|v| {
+      first = Table.at(places, v)
+      List.range(first, first + Table.at(graph.variables, v).size)
+    })
+    (own, q)
+  })
+  tiles = parts.fold(Table.repeat(ZERO, size * size), |t, (own, q)| {
+    pairs = own.enumerate().flat_map(|(i, row)| own.take(i + 1).map(|column| (row, column)))
+    pairs.zip(q.tiles).fold(t, |t1, ((row, column), m)| {
+      t2 = plus(t1, size * row + column, m)
+      if row == column { t2 } else { plus(t2, size * column + row, m.transpose()) }
+    })
+  })
+  vectors = parts.fold(Table.repeat(ORIGIN, size), |t, (own, q)| {
+    own.zip(q.vectors).fold(t, |t1, (row, v)| Table.set(t1, row, Table.at(t1, row).add(v)))
+  })
+  elements = Array.from_list(numbers_of(entries, 0))
+  n = elements.size()
+  at = |i: Int| elements.get(i).or(0)
+  h = Matrix.tabulate(n, n, |i, j| {
+    (a, b) = (at(i), at(j))
+    element(Table.at(tiles, size * (a / 3) + b / 3), a % 3, b % 3)
+  })
+  g = Vector.tabulate(n, |i| coordinate(Table.at(vectors, at(i) / 3), at(i) % 3))
+  c = covariance(graph, entries.map(|e| e.key))
+  cost = quadratics.fold(0.0, |acc, q| acc + q.cost)
+  Qr.factor(Matrix.identity(n).add(h.mul(c))).solve(g) match {
+    Some(y) -> cost - g.dot(c.mul_vec(y))
+    None    -> panic("Incremental.increase was given a factor whose numbers are not finite")
+  }
+}
+
+fn plus(t: Array[Array[Mat3[Float]]], index: Int, m: Mat3[Float]) -> Array[Array[Mat3[Float]]] {
+  Table.set(t, index, Table.at(t, index).add(m))
+}
+
 fn numbers_of(entries: List[Entry], first: Int) -> List[Int] {
   entries match {
     [] -> []
@@ -637,7 +695,11 @@ fn element(m: Mat3[Float], row: Int, column: Int) -> Float {
     1 -> Vec3(x: m.m10, y: m.m11, z: m.m12)
     _ -> Vec3(x: m.m20, y: m.m21, z: m.m22)
   }
-  column match {
+  coordinate(v, column)
+}
+
+fn coordinate(v: Vec3[Float], index: Int) -> Float {
+  index match {
     0 -> v.x
     1 -> v.y
     _ -> v.z
