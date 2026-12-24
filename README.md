@@ -57,7 +57,7 @@ solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
 ```
 
 - 情報行列は 6×6 で、並びは x、y、z、回転ベクトルの順です。回転ベクトルは、回転軸の向きに、角度（ラジアン）の長さを持つ 3 つの数です
-- ROS の共分散は、`Se3.covariance_in_child` で測った姿勢から見た向きに直し、`Mat6.inverse` で情報行列にします
+- ROS の共分散は、`Se3.covariance_in_child` で、測った姿勢から見た向きに直し、`Mat6.inverse` で情報行列にします。測っていない向きの分散が 0 の共分散には、逆行列がありません（`None`）。大きい分散を入れてください
 - 下の例に出てくる `Key` の `dimension: 3` は、3D では 6 にします
 - 下の例に出てくる `limit` は、1 回に 6 つの数を測るので、`Gnc` では `Robust.limit_99(6)`、`Guarded` では `Robust.limit_9999(6)` にします
 - `Optimizer` と `Gnc` はまとめて解くので、最初の値が悪いと、良くない答えで止まることがあります。`Gnc` は、そのとき本物のループもたくさん捨て、それでも `Converged` を返します。長く走った地図では、姿勢を 1 つずつ足す `Incremental` か `Guarded` を使うと、避けられることがあります
