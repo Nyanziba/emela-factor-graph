@@ -453,6 +453,99 @@ fn finds_poses_from_the_points_that_they_see() {
   })
 }
 
+# `information()` with two halves that differ. The average with its transpose is `information()`.
+fn uneven() -> Mat6[Float] {
+  turn = Mat3(
+    m00: 0.0,
+    m01: 8.0,
+    m02: -4.0,
+    m10: -8.0,
+    m11: 0.0,
+    m12: 2.0,
+    m20: 4.0,
+    m21: -2.0,
+    m22: 0.0,
+  )
+  beside = symmetric(1.0, 3.0, -5.0, 2.0, 7.0, -4.0).add(turn)
+  information().add(
+    Mat6(m00: turn, m01: beside, m10: beside.transpose().scale(-1.0), m11: turn.scale(-2.0)),
+  )
+}
+
+@test
+fn only_the_symmetric_part_of_the_information_counts() {
+  vs = poses()
+  measured = pose(0.3, 1.2, -0.8, -0.5, 0.9, 0.6)
+  (a, b) = (vs.key(0), vs.key(1))
+  prior = |w: Mat6[Float]| Spatial.prior(|s| s, a, measured, w)
+  between = |w: Mat6[Float]| Spatial.between(|s| s, a, b, measured, w)
+  automatic = |w: Mat6[Float]| {
+    Factor.from_residual([a], to_matrix(w), |s: Variables[Se3[Float]], ds| {
+      ds match {
+        [d] -> log_of(lifted(measured).between(changed(s.at(a), d)))
+        _   -> []
+      }
+    })
+  }
+  assert uneven() != information()
+  [prior, between, automatic].each(|f| {
+    assert (f(uneven()).linearize)(vs) == (f(information()).linearize)(vs)
+  })
+}
+
+fn block_of(m: Matrix[Float], row: Int, column: Int) -> Mat3[Float] {
+  at = |i: Int, j: Int| m.get(row + i, column + j).or(0.0)
+  Mat3(
+    m00: at(0, 0),
+    m01: at(0, 1),
+    m02: at(0, 2),
+    m10: at(1, 0),
+    m11: at(1, 1),
+    m12: at(1, 2),
+    m20: at(2, 0),
+    m21: at(2, 1),
+    m22: at(2, 2),
+  )
+}
+
+# The variances of the odometry of wheels, as they often come from ROS: x, y and the heading are
+# measured, and 1e6 stands for not known. On a pose that leans, the rotation mixes all of them.
+# Then the two halves of the computed information matrix differ by more than the least information,
+# and one half alone gives `Open`.
+@test
+fn the_covariance_of_wheel_odometry_comes_back() {
+  zero: Mat3[Float] = Mat3.zero()
+  sent = Mat6(
+    m00: Mat3.diagonal(Vec3(x: 1.0e-3, y: 1.0e-3, z: 1.0e6)),
+    m01: zero,
+    m10: zero,
+    m11: Mat3.diagonal(Vec3(x: 1.0e6, y: 1.0e6, z: 1.0e3)),
+  )
+  measured = pose(1.0, 2.0, 3.0, 0.5, 0.5, 0.5)
+  factors = measured.covariance_in_child(sent).inverse() match {
+    Some(w) -> [Spatial.prior(|s| s, name(0), measured, w)]
+    None    -> []
+  }
+  empty = Incremental.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+  graph = Incremental.update(empty, |s| Variables.added(s, [measured]), factors) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+  found = Incremental.covariance(graph, [name(0)])
+  back = measured.covariance_in_parent(
+    Mat6(
+      m00: block_of(found, 0, 0),
+      m01: block_of(found, 0, 3),
+      m10: block_of(found, 3, 0),
+      m11: block_of(found, 3, 3),
+    ),
+  )
+  [(back.m00, sent.m00), (back.m11, sent.m11)].each(|(a, b)| {
+    assert Float.abs(a.m00 / b.m00 - 1.0) < 1.0e-6
+    assert Float.abs(a.m11 / b.m11 - 1.0) < 1.0e-6
+    assert Float.abs(a.m22 / b.m22 - 1.0) < 1.0e-6
+  })
+}
+
 fn defect_of[A](f: fn() -> A fails {} uses {}) -> String {
   Exit.attempt(f) match {
     Success(_) -> ""

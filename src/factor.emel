@@ -2,8 +2,9 @@
 #
 # A factor compares a measurement with what the variables predict. The difference is its residual
 # `r`, and its cost is `transpose(r) * information * r`. The information matrix is the inverse of
-# the covariance of the measurement. The optimization looks for the variables with the least sum of
-# costs.
+# the covariance of the measurement. Only its symmetric part counts, so it does no harm that rounding
+# makes the two halves of a computed inverse differ. The optimization looks for the variables with
+# the least sum of costs.
 #
 # ```emela
 # import Autodiff.Dual

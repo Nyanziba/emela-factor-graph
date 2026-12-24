@@ -32,13 +32,14 @@ pub fn prior[S](
   measured: Se2[Float],
   information: Mat3[Float],
 ) -> Factor[S] {
+  weights = symmetric_part(information)
   Factor(keys: [key], linearize: |state| {
     residual = measured.between(poses(state).at(key)).log()
-    weighted = Se2.right_jacobian_inverse(residual).transpose().mul(information)
+    weighted = Se2.right_jacobian_inverse(residual).transpose().mul(weights)
     Quadratic(
       tiles: [weighted.mul(Se2.right_jacobian_inverse(residual))],
       vectors: [weighted.mul_vec(residual)],
-      cost: residual.dot(information.mul_vec(residual)),
+      cost: residual.dot(weights.mul_vec(residual)),
     )
   })
 }
@@ -51,6 +52,7 @@ pub fn between[S](
   measured: Se2[Float],
   information: Mat3[Float],
 ) -> Factor[S] {
+  weights = symmetric_part(information)
   Factor(keys: [from, to], linearize: |state| {
     all = poses(state)
     relative = all.at(from).between(all.at(to))
@@ -60,14 +62,20 @@ pub fn between[S](
     j = Se2.right_jacobian_inverse(residual)
     moved = relative.inverse().adjoint()
     turned = moved.transpose()
-    weighted = j.transpose().mul(information)
+    weighted = j.transpose().mul(weights)
     own = weighted.mul(j)
     cross = own.mul(moved)
     g = weighted.mul_vec(residual)
     Quadratic(
       tiles: [turned.mul(cross), cross.scale(-1.0), own],
       vectors: [turned.mul_vec(g).neg(), g],
-      cost: residual.dot(information.mul_vec(residual)),
+      cost: residual.dot(weights.mul_vec(residual)),
     )
   })
+}
+
+# The cost depends on no more than this part, and the solver reads only one half of the matrix. See
+# `Spatial`.
+fn symmetric_part(m: Mat3[Float]) -> Mat3[Float] {
+  m.add(m.transpose()).scale(0.5)
 }
