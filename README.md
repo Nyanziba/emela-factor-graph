@@ -122,6 +122,7 @@ exact = Incremental.with_limits(graph1, Limits(relinearize: 0.0, update: 0.0))
 Incremental.settled(exact, 10)
 ```
 
+- 因子を足したときに何がどの順で更新され、いつ線形化し直すかは、[docs/incremental-update.md](docs/incremental-update.md) にあります
 - 間違ったループが混ざるときは、次の `Guarded` を使います
 
 ### 間違ったループを捨てながら
