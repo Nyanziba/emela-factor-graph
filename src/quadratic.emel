@@ -26,6 +26,7 @@ pub fn element(q: Quadratic) -> Element {
 }
 
 ## The cost of the residual `r + sum(J * d)`, where `d` is the change of the variable of `J`.
+## `information` must be symmetric to the last bit, because `tiles` holds only one half of `H`.
 pub fn from_jacobians(
   residual: Vector[Float],
   information: Matrix[Float],

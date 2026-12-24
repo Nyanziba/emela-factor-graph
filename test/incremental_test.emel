@@ -206,6 +206,19 @@ fn iterated(
   }
 }
 
+# Nothing is seen at first, so the second kind is empty in two updates.
+fn a_late_point() -> List[Growth] {
+  [
+    Growth(poses: [truth(0)], points: [], factors: [prior(0, truth(0))]),
+    Growth(poses: [truth(1)], points: [], factors: [between(0, 1, measured(0, 1, 0.05))]),
+    Growth(
+      poses: [],
+      points: [place(0)],
+      factors: [sighting(0, 0, seen(0, 0)), sighting(1, 0, seen(1, 0))],
+    ),
+  ]
+}
+
 fn difference(
   a: Both[Variables[Se2[Float]], Variables[Vec2[Float]]],
   b: Both[Variables[Se2[Float]], Variables[Vec2[Float]]],
@@ -218,7 +231,7 @@ fn difference(
 }
 
 fn all_walks() -> List[List[Growth]] {
-  [walk(60, 0.05), two_walks(), at_once()]
+  [walk(60, 0.05), two_walks(), at_once(), a_late_point()]
 }
 
 # The tree alone: the factors are replaced only once, at the first values.

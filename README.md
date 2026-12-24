@@ -1,6 +1,6 @@
 # emela-factor-graph
 
-位置や姿勢を、たくさんの測定からまとめて求める [Emela](https://github.com/emela-lang/emela) のライブラリです。C++ の GTSAM や g2o にあたります。今は平面（2D）の姿勢の因子があります。
+位置や姿勢を、たくさんの測定からまとめて求める [Emela](https://github.com/emela-lang/emela) のライブラリです。C++ の GTSAM や g2o にあたります。平面（2D）と空間（3D）の姿勢の因子があります。
 
 まだ作り始めたところです。作るものと順番は [SPEC.md](SPEC.md) にあります。行列、疎な連立方程式、回転と姿勢、自動微分は [emath](https://github.com/Nyanziba/emath) のものを使います。
 
@@ -27,6 +27,41 @@ solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
 
 - 答えを決めるだけの測定がないときは、`Open` で失敗し、決まらない変数を 1 つ教えます
 - 新しいセンサーは、ズレ（残差）を計算する関数を書けば足せます。微分は `Factor.from_residual` が求めます。例は [factor.emel](src/factor.emel) の先頭と [optimizer_test.emel](test/optimizer_test.emel) にあります
+
+## 3D
+
+3D の姿勢は `Se3`、因子は `Spatial` です。ほかの使い方は 2D と同じです。
+
+```emela
+import FactorGraph.Optimizer
+import FactorGraph.Optimizer.{DEFAULT_OPTIONS}
+import FactorGraph.Spatial
+import FactorGraph.Variables
+import Lie.Se3
+import Lie.So3
+import Linalg.Mat6
+import Linalg.Vec3.{Vec3}
+
+# ドローンが 1 m ずつ 2 回上がった。最初の位置から直接測ると、2 m ではなく 1.7 m だった
+up = |z: Float| Se3.from_parts(So3.identity(), Vec3(x: 0.0, y: 0.0, z:))
+poses = Variables.of_kind(0, [up(0.0), up(1.0), up(2.0)])
+information = Mat6.identity()
+factors = [
+  Spatial.prior(|s| s, poses.key(0), Se3.identity(), information),
+  Spatial.between(|s| s, poses.key(0), poses.key(1), up(1.0), information),
+  Spatial.between(|s| s, poses.key(1), poses.key(2), up(1.0), information),
+  Spatial.between(|s| s, poses.key(0), poses.key(2), up(1.7), information),
+]
+solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
+# solution.state の z は 0、0.9、1.8
+```
+
+- 情報行列は 6×6 で、並びは x、y、z、回転ベクトルの順です。回転ベクトルは、回転軸の向きに、角度（ラジアン）の長さを持つ 3 つの数です
+- ROS の共分散は、`Se3.covariance_in_child` で、測った姿勢から見た向きに直し、`Mat6.inverse` で情報行列にします。測っていない向きの分散が 0 の共分散には、逆行列がありません（`None`）。大きい分散を入れてください
+- 下の例に出てくる `Key` の `dimension: 3` は、3D では 6 にします
+- 下の例に出てくる `limit` は、1 回に 6 つの数を測るので、`Gnc` では `Robust.limit_99(6)`、`Guarded` では `Robust.limit_9999(6)` にします
+- `Optimizer` と `Gnc` はまとめて解くので、最初の値が悪いと、良くない答えで止まることがあります。`Gnc` は、そのとき本物のループもたくさん捨て、それでも `Converged` を返します。長く走った地図では、姿勢を 1 つずつ足す `Incremental` か `Guarded` を使うと、避けられることがあります
+- 新しいセンサーの因子の例は、[spatial_test.emel](test/spatial_test.emel) の `finds_poses_from_the_points_that_they_see` にあります
 
 ## 間違った測定
 
@@ -130,11 +165,11 @@ Incremental.estimate(Guarded.graph(map))
 map1 = if Guarded.needs_review(map) { Guarded.reviewed(map) } else { map }
 ```
 
-- `reviewed` は全体を何度か解き直すので、3500 姿勢の地図で 1〜9 秒止まります（Apple M4）。弾いたループが多いほど長くかかります。誤差を大きく見積もりすぎると、数十秒かかることもあります。待てる時に呼んでください
+- `reviewed` は全体を何度か解き直すので、2D の 3500 姿勢の地図で 1〜9 秒止まります（Apple M4）。3D では、1 姿勢あたりでその数倍かかります。弾いたループが多いほど長くかかります。誤差を大きく見積もりすぎると、数十秒かかることもあります。待てる時に呼んでください
 - 走り終わったら、`needs_review` が偽でも 1 度 `reviewed` を呼んでください。合図が出ないまま、間違いが残っていることがあります
 - 線は `limit_9999` を勧めます。`limit_99` は、本物も 100 本に 1 本は弾きます。誤差の見積もりが小さすぎたときに、捨てる本物の数も `limit_9999` より多くなりました
 - 推定をさらに細かくしたいときは、`Guarded.graph(map)` に、上の `with_limits` と `settled` を使ってください
-- 同じ向きにずれた間違いが続くと、残ることがあります。結果は [SPEC](SPEC.md) の「M5b の結果」にあります
+- 同じ向きにずれた間違いが続くと、残ることがあります。1 歩ごとの誤差が大きいデータでは、1 本だけの惜しい間違いも残ることがあります。結果は [SPEC](SPEC.md) の「M5b の結果」（2D）と「M6 の結果」（3D）にあります
 - 疑う因子だけでは、変数は決まりません。新しい姿勢には、信じる因子を必ず 1 つ付けてください
 
 ## 手で解く
@@ -214,7 +249,7 @@ d0 = (0.3 - 0.1 - 0.2) / 3 = 0
 まだ版を出していないので、使うリポジトリを隣に clone します。
 
 ```sh
-git clone -b feat/math https://github.com/Nyanziba/x emela-x
+git clone https://github.com/Nyanziba/x emela-x
 git clone https://github.com/Nyanziba/emath
 git clone https://github.com/Nyanziba/emela-factor-graph
 cd emela-factor-graph

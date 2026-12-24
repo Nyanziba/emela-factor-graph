@@ -66,7 +66,7 @@ pub opaque type Incremental[S](
   far: List[Int],
 )
 
-type Numbered(id: Int, count: Int, numbers: Array[Array[Int]])
+type Numbered(id: Int, dimension: Int, count: Int, numbers: Array[Array[Int]])
 
 # A change under this counts as rounding, also with limits of 0. Otherwise the graph would never stand
 # still. On a map of 3500 poses the estimate changes by 1e-12 from one update to the next in the end.
@@ -206,7 +206,7 @@ fn with_variables[S: State](graph: Incremental[S], base: S) -> Incremental[S] {
   kinds.fold(Incremental(base:, ..graph), |g, k| {
     own = numbered(g.kinds, k.id) match {
       Some(n) -> n
-      None    -> Numbered(id: k.id, count: 0, numbers: Table.empty())
+      None    -> Numbered(id: k.id, dimension: k.dimension, count: 0, numbers: Table.empty())
     }
     added = List.range(own.count, k.count)
     if added.is_empty() {
@@ -230,7 +230,7 @@ fn with_variables[S: State](graph: Incremental[S], base: S) -> Incremental[S] {
         ),
       )
       Incremental(
-        kinds: with_kind(g.kinds, Numbered(id: k.id, count: k.count, numbers:)),
+        kinds: with_kind(g.kinds, Numbered(count: k.count, numbers:, ..own)),
         names:,
         system: Growing.with_unknowns(g.system, added.map(|_| size)),
         ..g,
@@ -255,7 +255,12 @@ fn with_kind(kinds: List[Numbered], kind: Numbered) -> List[Numbered] {
 
 fn number(kinds: List[Numbered], key: Key) -> Int {
   numbered(kinds, key.kind) match {
-    Some(k) where key.index >= 0 && key.index < k.count -> Table.at(k.numbers, key.index)
+    Some(k) where key.index >= 0 && key.index < k.count -> {
+      if key.dimension != k.dimension {
+        panic("Incremental was given #{key}, whose dimension should be #{k.dimension}")
+      }
+      Table.at(k.numbers, key.index)
+    }
     _ -> panic("Incremental was given #{key}, which is not in the state")
   }
 }

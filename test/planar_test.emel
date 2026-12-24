@@ -114,3 +114,29 @@ fn prior_has_the_derivatives_of_its_residual() {
     assert largest_difference((by_hand.linearize)(vs), (automatic.linearize)(vs)) < 1.0e-11
   })
 }
+
+@test
+fn only_the_symmetric_part_of_the_information_counts() {
+  vs = poses()
+  measured = Se2.from_xy_angle(0.3, 1.2, -0.8)
+  (a, b) = (vs.key(0), vs.key(1))
+  # The average of this one with its transpose is `information()`.
+  uneven = information().add(
+    Mat3(
+      m00: 0.0,
+      m01: 8.0,
+      m02: -4.0,
+      m10: -8.0,
+      m11: 0.0,
+      m12: 2.0,
+      m20: 4.0,
+      m21: -2.0,
+      m22: 0.0,
+    ),
+  )
+  prior = |w: Mat3[Float]| Planar.prior(|s| s, a, measured, w)
+  between = |w: Mat3[Float]| Planar.between(|s| s, a, b, measured, w)
+  [prior, between].each(|f| {
+    assert (f(uneven).linearize)(vs) == (f(information()).linearize)(vs)
+  })
+}

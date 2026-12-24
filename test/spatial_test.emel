@@ -1,0 +1,607 @@
+import Autodiff.Dual
+import Autodiff.Dual.{Dual}
+import Factor
+import Factor.{Factor}
+import Gnc
+import Gnc.{Suspect}
+import Guarded
+import Incremental
+import Incremental.{DEFAULT_LIMITS, Incremental, Limits}
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Lie.So3
+import Linalg.Mat3.{Mat3}
+import Linalg.Mat6
+import Linalg.Mat6.{Mat6}
+import Linalg.Matrix
+import Linalg.Matrix.{Matrix}
+import Linalg.Vec3.{Vec3}
+import Linalg.Vec6.{Vec6}
+import Math
+import Math.Numeric.{Num}
+import Optimizer
+import Optimizer.{Converged, DEFAULT_OPTIONS, Open, Options, Solution}
+import Quadratic.{Quadratic}
+import Robust
+import Spatial
+import Std.Cause
+import Std.Exit
+import Std.Exit.{Failure, Success}
+import Variables
+import Variables.{Both, Key, Variable, Variables}
+
+fn symmetric(a: Float, b: Float, c: Float, d: Float, e: Float, f: Float) -> Mat3[Float] {
+  Mat3(m00: a, m01: b, m02: c, m10: b, m11: d, m12: e, m20: c, m21: e, m22: f)
+}
+
+fn information() -> Mat6[Float] {
+  beside = Mat3(
+    m00: 1.0,
+    m01: -2.0,
+    m02: 0.5,
+    m10: 3.0,
+    m11: 0.25,
+    m12: -1.0,
+    m20: 2.0,
+    m21: 1.5,
+    m22: -0.75,
+  )
+  Mat6(
+    m00: symmetric(40.0, 3.0, -2.0, 25.0, 5.0, 30.0),
+    m01: beside,
+    m10: beside.transpose(),
+    m11: symmetric(90.0, -4.0, 6.0, 70.0, 2.0, 50.0),
+  )
+}
+
+fn rows_of(m: Mat3[Float]) -> List[List[Float]] {
+  [[m.m00, m.m01, m.m02], [m.m10, m.m11, m.m12], [m.m20, m.m21, m.m22]]
+}
+
+fn to_matrix(m: Mat6[Float]) -> Matrix[Float] {
+  beside = |a: Mat3[Float], b: Mat3[Float]| rows_of(a).zip(rows_of(b)).map(|(x, y)| x.append(y))
+  Matrix.from_rows(beside(m.m00, m.m01).append(beside(m.m10, m.m11)))
+}
+
+fn pose(x: Float, y: Float, z: Float, a: Float, b: Float, c: Float) -> Se3[Float] {
+  Se3.from_parts(So3.exp(Vec3(x: a, y: b, z: c)), Vec3(x:, y:, z:))
+}
+
+fn lifted(p: Se3[Float]) -> Se3[Dual[Float]] {
+  t = p.translation()
+  (x, y, z, w) = p.rotation().to_quaternion()
+  c = Dual.constant
+  So3.from_quaternion(c(x), c(y), c(z), c(w)) match {
+    Some(r) -> Se3.from_parts(r, Vec3(x: c(t.x), y: c(t.y), z: c(t.z)))
+    None    -> panic("a pose has a quaternion of length 1")
+  }
+}
+
+fn changed(p: Se3[Float], delta: List[Dual[Float]]) -> Se3[Dual[Float]] {
+  delta match {
+    [x, y, z, a, b, c] -> {
+      lifted(p).retract(Vec6(head: Vec3(x:, y:, z:), tail: Vec3(x: a, y: b, z: c)))
+    }
+    _ -> panic("a pose has six numbers")
+  }
+}
+
+fn log_of(p: Se3[Dual[Float]]) -> List[Dual[Float]] {
+  v = p.log()
+  [v.head.x, v.head.y, v.head.z, v.tail.x, v.tail.y, v.tail.z]
+}
+
+fn largest_difference(a: Quadratic, b: Quadratic) -> Float {
+  assert a.tiles.length() == b.tiles.length()
+  assert a.vectors.length() == b.vectors.length()
+  tiles = a.tiles.zip(b.tiles).flat_map(|(x, y)| rows_of(x.sub(y)).flatten())
+  vectors = a.vectors.zip(b.vectors).flat_map(|(x, y)| {
+    d = x.sub(y)
+    [d.x, d.y, d.z]
+  })
+  [a.cost - b.cost, ..tiles.append(vectors)].fold(0.0, |acc, x| Float.max(acc, Float.abs(x)))
+}
+
+fn poses() -> Variables[Se3[Float]] {
+  Variables.of_kind(
+    0,
+    [
+      pose(1.0, -2.0, 0.5, 0.4, -0.3, 1.1),
+      pose(2.5, 0.5, -1.0, -1.9, 0.7, 0.2),
+      pose(-1.0, 0.25, 3.0, 0.1, 2.0, -1.5),
+    ],
+  )
+}
+
+@test
+fn between_has_the_derivatives_of_its_residual() {
+  vs = poses()
+  measured = pose(0.3, 1.2, -0.8, -0.5, 0.9, 0.6)
+  [(0, 1), (1, 0), (1, 2), (2, 0)].each(|(i, j)| {
+    (a, b) = (vs.key(i), vs.key(j))
+    by_hand = Spatial.between(|s| s, a, b, measured, information())
+    automatic = Factor.from_residual(
+      [a, b],
+      to_matrix(information()),
+      |s: Variables[Se3[Float]], ds| {
+        ds match {
+          [da, db] -> {
+            log_of(lifted(measured).between(changed(s.at(a), da).between(changed(s.at(b), db))))
+          }
+          _ -> []
+        }
+      },
+    )
+    difference = largest_difference((by_hand.linearize)(vs), (automatic.linearize)(vs))
+    # The numbers go up to about 1600.
+    assert difference < 1.0e-11
+  })
+}
+
+@test
+fn prior_has_the_derivatives_of_its_residual() {
+  vs = poses()
+  measured = pose(0.3, 1.2, -0.8, -0.5, 0.9, 0.6)
+  [0, 1, 2].each(|i| {
+    k = vs.key(i)
+    by_hand = Spatial.prior(|s| s, k, measured, information())
+    automatic = Factor.from_residual([k], to_matrix(information()), |s: Variables[Se3[Float]], ds| {
+      ds match {
+        [d] -> log_of(lifted(measured).between(changed(s.at(k), d)))
+        _   -> []
+      }
+    })
+    difference = largest_difference((by_hand.linearize)(vs), (automatic.linearize)(vs))
+    assert difference < 1.0e-11
+  })
+}
+
+@test
+fn a_turn_counts_the_short_way_round() {
+  # 5 radians to the left are 1.28 to the right. The sum is the square of 2 pi - 5.
+  vs = Variables.of_kind(0, [pose(0.0, 0.0, 0.0, 0.0, 0.0, 5.0)])
+  prior = Spatial.prior(|s| s, vs.key(0), Se3.identity(), Mat6.identity())
+  assert Float.abs((prior.linearize)(vs).cost - 1.646564532561569) < 1.0e-14
+}
+
+@test
+fn a_measured_height_is_shared_by_the_steps() {
+  up = |z: Float| pose(0.0, 0.0, z, 0.0, 0.0, 0.0)
+  vs = Variables.of_kind(0, [up(0.0), up(1.0), up(2.0)])
+  i = Mat6.identity()
+  result = solved(
+    vs,
+    [
+      Spatial.prior(|s| s, vs.key(0), Se3.identity(), i),
+      Spatial.between(|s| s, vs.key(0), vs.key(1), up(1.0), i),
+      Spatial.between(|s| s, vs.key(1), vs.key(2), up(1.0), i),
+      Spatial.between(|s| s, vs.key(0), vs.key(2), up(1.7), i),
+    ],
+  )
+  assert result.reason == Converged
+  assert Float.abs(result.cost - 0.03) < 1.0e-14
+  assert difference(result.state, Variables.of_kind(0, [up(0.0), up(0.9), up(1.8)])) < 1.0e-14
+}
+
+# A walk that climbs, turns about all three axes, and now and then sees an old pose again.
+
+fn random(seed: Int) -> Float {
+  a = Int.bit_and(seed * 1103515245 + 12345, 2147483647)
+  b = Int.bit_and(Int.bit_xor(a, Int.shift_right(a, 11)) * 69069 + 1, 2147483647)
+  Float.from_int(b % 2001 - 1000) / 1000.0
+}
+
+fn noise(seed: Int, size: Float) -> Se3[Float] {
+  n = |k: Int| size * random(seed * 31 + k)
+  pose(n(1), n(2), n(3), n(4), n(5), n(6))
+}
+
+fn truth(k: Int) -> Se3[Float] {
+  a = 0.4 * Float.from_int(k)
+  pose(3.0 * Math.cos(a), 3.0 * Math.sin(a), 0.25 * Float.from_int(k), Math.sin(a), 0.5 * a, 1.0)
+}
+
+fn name(index: Int) -> Key {
+  Key(kind: 0, index:, dimension: 6)
+}
+
+fn guess(k: Int, size: Float) -> Se3[Float] {
+  if k == 0 { truth(0) } else { truth(k).compose(noise(k + 1000, size)) }
+}
+
+fn guesses(size: Float) -> Variables[Se3[Float]] {
+  Variables.of_kind(0, List.range(0, 24).map(|k| guess(k, size)))
+}
+
+# What comes in with pose `k`.
+fn factors_of(k: Int, size: Float) -> List[Factor[Variables[Se3[Float]]]] {
+  between = |a: Int| {
+    measured = truth(a).between(truth(k)).compose(noise(a * 97 + k, size))
+    Spatial.between(|s| s, name(a), name(k), measured, information())
+  }
+  if k == 0 {
+    [Spatial.prior(|s| s, name(0), truth(0), information())]
+  } else {
+    if k % 4 == 3 { [between(k - 1), between(k * 7 % (k - 1))] } else { [between(k - 1)] }
+  }
+}
+
+fn walk(size: Float) -> List[Factor[Variables[Se3[Float]]]] {
+  List.range(0, 24).flat_map(|k| factors_of(k, size))
+}
+
+fn solved(
+  start: Variables[Se3[Float]],
+  factors: List[Factor[Variables[Se3[Float]]]],
+) -> Solution[Variables[Se3[Float]]] {
+  Optimizer.optimize(start, factors, Options(tolerance: 1.0e-12, ..DEFAULT_OPTIONS)) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+fn difference(a: Variables[Se3[Float]], b: Variables[Se3[Float]]) -> Float {
+  assert a.size() == b.size()
+  a.to_list().zip(b.to_list()).fold(0.0, |acc, (p, q)| Float.max(acc, p.local(q).norm()))
+}
+
+@test
+fn finds_the_poses_behind_exact_measurements() {
+  result = solved(guesses(0.2), walk(0.0))
+  assert result.reason == Converged
+  assert result.cost < 1.0e-24
+  assert difference(result.state, guesses(0.0)) < 1.0e-13
+}
+
+# The largest distance from what GTSAM finds for the noisy walk, after so many iterations that the poses
+# stand still.
+fn distance_from_gtsam(state: Variables[Se3[Float]]) -> Float {
+  [
+    (
+      7,
+      Vec3(x: -3.034109688119235, y: 1.0605964154515262, z: 1.461357758882523),
+      (0.13487136518871054, 0.612670552827672, 0.4153915444762656, 0.658706591228288),
+    ),
+    (
+      15,
+      Vec3(x: 2.5632895379889113, y: -0.8388544977059348, z: 3.7878240995201415),
+      (-0.0810135593033667, 0.9634704586399019, 0.25510887352370926, -0.00899673200007101),
+    ),
+    (
+      23,
+      Vec3(x: -3.2009041082394925, y: 0.8587473361583093, z: 5.505518065966856),
+      (-0.06063021607081397, -0.6687972571632407, -0.12985882295846757, 0.7295004398970393),
+    ),
+  ].fold(0.0, |acc, (k, t, (x, y, z, w))| {
+    r = So3.from_quaternion(x, y, z, w) match {
+      Some(r) -> r
+      None    -> panic("the quaternion of the test is 0")
+    }
+    Float.max(acc, state.at(name(k)).local(Se3.from_parts(r, t)).norm())
+  })
+}
+
+@test
+fn agrees_with_gtsam_on_a_noisy_walk() {
+  result = solved(guesses(0.1), walk(0.1))
+  assert result.reason == Converged
+  assert Float.abs(result.cost - 7.4757219644677) < 1.0e-11
+  # The search ends when the cost no longer falls. The poses still move a little then.
+  assert distance_from_gtsam(result.state) < 1.0e-6
+}
+
+fn exact() -> Limits {
+  Limits(relinearize: 0.0, update: 0.0)
+}
+
+# The walk pose by pose. Each pose starts where its guess is.
+fn grown(size: Float, limits: Limits) -> Incremental[Variables[Se3[Float]]] {
+  empty = Incremental.empty(Variables.of_kind(0, []), limits)
+  List.range(0, 24).fold(empty, |graph, k| {
+    Incremental.update(
+      graph,
+      |s| Variables.added(s, [guess(k, size)]),
+      factors_of(k, size),
+    ) escape {
+      Open(key:) -> panic("#{key} is open")
+    }
+  })
+}
+
+@test
+fn settles_at_the_solution_of_the_whole_graph() {
+  graph = Incremental.with_limits(grown(0.1, DEFAULT_LIMITS), exact())
+  settled = Incremental.settled(graph, 10) escape { Open(key:) -> panic("#{key} is open") }
+  assert !Incremental.is_moving(settled)
+  assert Float.abs(Incremental.cost(settled) - 7.4757219644677) < 1.0e-11
+  assert distance_from_gtsam(Incremental.estimate(settled)) < 1.0e-9
+}
+
+@test
+fn covariances_agree_with_gtsam() {
+  graph = grown(0.0, exact())
+  covariance = |keys: List[Key]| Incremental.covariance(graph, keys)
+  last = Matrix.from_rows(
+    [
+      [0.9590927974, 0.2079389128, -0.7901224120, -0.0074465947, 0.1441265812, 0.0306346233],
+      [0.2079389128, 2.7517833916, 0.0231494305, -0.2534713432, 0.0135145536, 0.2291405381],
+      [-0.7901224120, 0.0231494305, 1.0847842019, -0.0168613654, -0.1771295874, -0.0056102052],
+      [-0.0074465947, -0.2534713432, -0.0168613654, 0.0571551505, 0.0001236948, -0.0035817231],
+      [0.1441265812, 0.0135145536, -0.1771295874, 0.0001236948, 0.0458855589, -0.0001383950],
+      [0.0306346233, 0.2291405381, -0.0056102052, -0.0035817231, -0.0001383950, 0.0568056455],
+    ],
+  )
+  assert covariance([name(23)]).sub(last).norm() < 1.0e-9
+  # How the poses 7 and 20 vary together.
+  cross = Matrix.from_rows(
+    [
+      [-0.2663530085, 0.4986857636, 0.5802535368, -0.1353353184, -0.1026689353, 0.0336464526],
+      [0.0791737479, 1.0254897821, -0.3693152183, -0.0985228078, 0.0533033419, 0.1358645701],
+      [-0.0287089106, 0.8558705111, -0.4127016234, -0.0774997261, 0.0429320576, 0.1033482214],
+      [-0.0314950060, 0.2223067446, -0.1093570851, -0.0245569319, 0.0155128570, 0.0355454286],
+      [-0.0084828090, 0.0082018450, -0.0063348055, 0.0381302440, 0.0120228443, 0.0105760312],
+      [0.0539194615, -0.1326404387, -0.1382642285, -0.0029649714, 0.0286519759, -0.0274194460],
+    ],
+  )
+  both = covariance([name(7), name(20)])
+  block = |i: Int, j: Int| both.block(i, j, 6, 6).or(Matrix.zeros(6, 6))
+  assert block(0, 6).sub(cross).norm() < 1.0e-9
+  assert block(6, 0).sub(cross.transpose()).norm() < 1.0e-9
+  # The first pose is held by its prior alone.
+  held = covariance([name(0)]).mul(to_matrix(information()))
+  assert held.sub(Matrix.identity(6)).norm() < 1.0e-13
+}
+
+# What `factors_of` has for pose `k` after the first one. For pose 17, it is false: it takes the pose
+# for pose 14.
+fn closures_of(k: Int) -> List[Suspect[Variables[Se3[Float]]]] {
+  closures = if k == 17 {
+    [Spatial.between(|s| s, name(4), name(17), truth(4).between(truth(14)), information())]
+  } else {
+    factors_of(k, 0.1).drop(1)
+  }
+  closures.map(|f| Suspect(factor: f, limit: Robust.limit_9999(6)))
+}
+
+@test
+fn a_false_closure_does_not_get_in() {
+  empty = Guarded.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+  map = List.range(0, 24).fold(empty, |m, k| {
+    Guarded.update(
+      m,
+      |s| Variables.added(s, [guess(k, 0.1)]),
+      factors_of(k, 0.1).take(1),
+      closures_of(k),
+    ) escape {
+      Open(key:) -> panic("#{key} is open")
+    }
+  })
+  assert Guarded.used(map) == [True, True, True, True, False, True, True]
+  assert !Guarded.needs_review(map)
+  graph = Incremental.with_limits(Guarded.graph(map), exact())
+  settled = Incremental.settled(graph, 10) escape { Open(key:) -> panic("#{key} is open") }
+  assert distance_from_gtsam(Incremental.estimate(settled)) < 1.0e-9
+}
+
+@test
+fn a_false_closure_gets_no_weight() {
+  odometry = List.range(0, 24).flat_map(|k| factors_of(k, 0.1).take(1))
+  closures = List.range(0, 24).flat_map(closures_of)
+  options = Options(tolerance: 1.0e-12, ..DEFAULT_OPTIONS)
+  result = Gnc.optimize(guesses(0.1), odometry, closures, options) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+  assert result.reason == Converged
+  assert result.weights == [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+  assert Float.abs(result.cost - 7.4757219644677) < 1.0e-11
+  assert distance_from_gtsam(result.state) < 1.0e-6
+}
+
+# Poses and points together.
+
+fn seen(k: Int, j: Int) -> Vec3[Float] {
+  truth(k).inverse().act(place(j))
+}
+
+fn place(j: Int) -> Vec3[Float] {
+  Vec3(x: 5.0 * random(j * 77 + 5), y: 5.0 * random(j * 77 + 6), z: 5.0 * random(j * 77 + 7))
+}
+
+@test
+fn finds_poses_from_the_points_that_they_see() {
+  point = |j: Int| Key(kind: 1, index: j, dimension: 3)
+  sighting = |k: Int, j: Int| {
+    measured = seen(k, j)
+    Factor.from_residual(
+      [name(k), point(j)],
+      Matrix.identity(3).scale(20.0),
+      |s: Both[Variables[Se3[Float]], Variables[Vec3[Float]]], ds| {
+        ds match {
+          [dp, [x, y, z]] -> {
+            p = s.second.at(point(j))
+            c = Dual.constant
+            q = Vec3(x: c(p.x).add(x), y: c(p.y).add(y), z: c(p.z).add(z))
+            r = changed(s.first.at(name(k)), dp).inverse().act(q)
+            [r.x.sub(c(measured.x)), r.y.sub(c(measured.y)), r.z.sub(c(measured.z))]
+          }
+          _ -> []
+        }
+      },
+    )
+  }
+  # No pose is measured from another one. The first is known, and each sees four points.
+  first = Spatial.prior(
+    |s: Both[Variables[Se3[Float]], Variables[Vec3[Float]]]| s.first,
+    name(0),
+    truth(0),
+    information(),
+  )
+  sightings = List.range(0, 4).flat_map(|k| List.range(0, 4).map(|j| sighting(k, j)))
+  start = Both(
+    first: Variables.of_kind(0, List.range(0, 4).map(|k| guess(k, 0.1))),
+    second: Variables.of_kind(
+      1,
+      List.range(0, 4).map(|j| place(j).add(noise(j, 0.1).translation())),
+    ),
+  )
+  result = Optimizer.optimize(start, [first, ..sightings], DEFAULT_OPTIONS) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+  assert result.cost < 1.0e-20
+  assert difference(result.state.first, Variables.of_kind(0, List.range(0, 4).map(truth))) < 1.0e-11
+  List.range(0, 4).each(|j| {
+    assert result.state.second.at(point(j)).sub(place(j)).norm() < 1.0e-11
+  })
+}
+
+# `information()` with two halves that differ. The average with its transpose is `information()`.
+fn uneven() -> Mat6[Float] {
+  turn = Mat3(
+    m00: 0.0,
+    m01: 8.0,
+    m02: -4.0,
+    m10: -8.0,
+    m11: 0.0,
+    m12: 2.0,
+    m20: 4.0,
+    m21: -2.0,
+    m22: 0.0,
+  )
+  beside = symmetric(1.0, 3.0, -5.0, 2.0, 7.0, -4.0).add(turn)
+  information().add(
+    Mat6(m00: turn, m01: beside, m10: beside.transpose().scale(-1.0), m11: turn.scale(-2.0)),
+  )
+}
+
+@test
+fn only_the_symmetric_part_of_the_information_counts() {
+  vs = poses()
+  measured = pose(0.3, 1.2, -0.8, -0.5, 0.9, 0.6)
+  (a, b) = (vs.key(0), vs.key(1))
+  prior = |w: Mat6[Float]| Spatial.prior(|s| s, a, measured, w)
+  between = |w: Mat6[Float]| Spatial.between(|s| s, a, b, measured, w)
+  automatic = |w: Mat6[Float]| {
+    Factor.from_residual([a], to_matrix(w), |s: Variables[Se3[Float]], ds| {
+      ds match {
+        [d] -> log_of(lifted(measured).between(changed(s.at(a), d)))
+        _   -> []
+      }
+    })
+  }
+  assert uneven() != information()
+  [prior, between, automatic].each(|f| {
+    assert (f(uneven()).linearize)(vs) == (f(information()).linearize)(vs)
+  })
+}
+
+fn block_of(m: Matrix[Float], row: Int, column: Int) -> Mat3[Float] {
+  at = |i: Int, j: Int| m.get(row + i, column + j).or(0.0)
+  Mat3(
+    m00: at(0, 0),
+    m01: at(0, 1),
+    m02: at(0, 2),
+    m10: at(1, 0),
+    m11: at(1, 1),
+    m12: at(1, 2),
+    m20: at(2, 0),
+    m21: at(2, 1),
+    m22: at(2, 2),
+  )
+}
+
+# The variances of the odometry of wheels, as they often come from ROS: x, y and the heading are
+# measured, and 1e6 stands for not known. On a pose that leans, the rotation mixes all of them.
+# Then the two halves of the computed information matrix differ by more than the least information,
+# and one half alone gives `Open`.
+@test
+fn the_covariance_of_wheel_odometry_comes_back() {
+  zero: Mat3[Float] = Mat3.zero()
+  sent = Mat6(
+    m00: Mat3.diagonal(Vec3(x: 1.0e-3, y: 1.0e-3, z: 1.0e6)),
+    m01: zero,
+    m10: zero,
+    m11: Mat3.diagonal(Vec3(x: 1.0e6, y: 1.0e6, z: 1.0e3)),
+  )
+  measured = pose(1.0, 2.0, 3.0, 0.5, 0.5, 0.5)
+  factors = measured.covariance_in_child(sent).inverse() match {
+    Some(w) -> [Spatial.prior(|s| s, name(0), measured, w)]
+    None    -> []
+  }
+  empty = Incremental.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+  graph = Incremental.update(empty, |s| Variables.added(s, [measured]), factors) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+  found = Incremental.covariance(graph, [name(0)])
+  back = measured.covariance_in_parent(
+    Mat6(
+      m00: block_of(found, 0, 0),
+      m01: block_of(found, 0, 3),
+      m10: block_of(found, 3, 0),
+      m11: block_of(found, 3, 3),
+    ),
+  )
+  [(back.m00, sent.m00), (back.m11, sent.m11)].each(|(a, b)| {
+    assert Float.abs(a.m00 / b.m00 - 1.0) < 1.0e-6
+    assert Float.abs(a.m11 / b.m11 - 1.0) < 1.0e-6
+    assert Float.abs(a.m22 / b.m22 - 1.0) < 1.0e-6
+  })
+}
+
+fn defect_of[A](f: fn() -> A fails {} uses {}) -> String {
+  Exit.attempt(f) match {
+    Success(_) -> ""
+    Failure(c) -> Cause.to_string(c)
+  }
+}
+
+@test
+fn a_change_of_a_pose_has_six_numbers() {
+  p = truth(3)
+  (head, tail) = (Vec3(x: 0.1, y: 0.2, z: 0.3), Vec3(x: -0.7, y: 0.4, z: 0.9))
+  assert p.dimension() == 6
+  assert p.moved([head, tail]) == p.retract(Vec6(head:, tail:))
+  assert defect_of(|| p.moved([head])) == "defect: Se3 was given a change of 1 groups of three"
+}
+
+# Two poses, and factors that call the second one `key`.
+fn two_factors(key: Key) -> List[Factor[Variables[Se3[Float]]]] {
+  [
+    Spatial.prior(|s| s, name(0), truth(0), information()),
+    Spatial.between(|s| s, name(0), key, truth(0).between(truth(1)), information()),
+  ]
+}
+
+fn optimized_with(key: Key) -> Solution[Variables[Se3[Float]]] {
+  start = Variables.of_kind(0, [truth(0), truth(1)])
+  Optimizer.optimize(start, two_factors(key), DEFAULT_OPTIONS) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+fn graph_with(key: Key) -> Incremental[Variables[Se3[Float]]] {
+  empty = Incremental.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+  Incremental.update(empty, |s| Variables.added(s, [truth(0), truth(1)]), two_factors(key)) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+@test
+fn the_name_of_a_pose_says_that_it_has_six_numbers() {
+  # As for a pose in the plane.
+  wrong = Key(kind: 0, index: 1, dimension: 3)
+  given = "Key(kind: 0, index: 1, dimension: 3), whose dimension should be 6"
+  assert defect_of(|| optimized_with(wrong))
+    == "defect: Optimizer.optimize was given a factor of #{given}"
+  assert defect_of(|| graph_with(wrong)) == "defect: Incremental was given #{given}"
+  assert defect_of(|| Incremental.covariance(graph_with(name(1)), [wrong]))
+    == "defect: Incremental was given #{given}"
+}
+
+@test
+fn a_pose_that_is_not_in_the_state_is_a_defect() {
+  [-1, 2].each(|index| {
+    given = "Key(kind: 0, index: #{index}, dimension: 6), which is not in the state"
+    assert defect_of(|| optimized_with(name(index)))
+      == "defect: Optimizer.optimize was given a factor of #{given}"
+    assert defect_of(|| graph_with(name(index))) == "defect: Incremental was given #{given}"
+  })
+}

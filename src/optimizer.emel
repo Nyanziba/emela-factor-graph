@@ -65,7 +65,7 @@ const SHORT_STEPS = 1.0
 const LARGEST_DAMPING = 1.0e12
 
 ## Optimizes from the state `start`. A defect if a factor names a variable that `start` does not
-## have, or the same one twice.
+## have or that has another dimension there, or the same one twice.
 pub fn optimize[S: State](start: S, factors: List[Factor[S]], options: Options) -> Solution[S]
   fails Open {
   kinds = start.kinds()
@@ -100,7 +100,12 @@ fn has_repeated(numbers: List[Int]) -> Bool {
 
 fn number(kinds: List[Kind], key: Key, first: Int) -> Int {
   kinds match {
-    [k, ..rest] -> if k.id == key.kind && key.index < k.count {
+    [k, ..rest] -> if k.id == key.kind && key.index >= 0 && key.index < k.count {
+      if key.dimension != k.dimension {
+        panic(
+          "Optimizer.optimize was given a factor of #{key}, whose dimension should be #{k.dimension}",
+        )
+      }
       first + key.index
     } else {
       number(rest, key, first + k.count)
