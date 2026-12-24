@@ -48,9 +48,10 @@ pub fn from_jacobians[S](
   information: Matrix[Float],
   linearize: fn(S) -> (Vector[Float], List[Matrix[Float]]) fails {} uses {},
 ) -> Factor[S] {
+  symmetric = information.add(information.transpose()).scale(0.5)
   Factor(keys:, linearize: |state| {
     (residual, jacobians) = linearize(state)
-    Quadratic.from_jacobians(residual, information, jacobians)
+    Quadratic.from_jacobians(residual, symmetric, jacobians)
   })
 }
 

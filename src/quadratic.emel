@@ -25,18 +25,17 @@ pub fn element(q: Quadratic) -> Element {
   Element(tiles: q.tiles, vectors: q.vectors)
 }
 
-## The cost of the residual `r + sum(J * d)`, where `d` is the change of the variable of `J`. Only
-## the symmetric part of `information` counts.
+## The cost of the residual `r + sum(J * d)`, where `d` is the change of the variable of `J`.
+## `information` must be symmetric to the last bit, because `tiles` holds only one half of `H`.
 pub fn from_jacobians(
   residual: Vector[Float],
   information: Matrix[Float],
   jacobians: List[Matrix[Float]],
 ) -> Quadratic {
-  weights = information.add(information.transpose()).scale(0.5)
-  weighted = weights.mul_vec(residual)
+  weighted = information.mul_vec(residual)
   parts = jacobians.map(|j| {
     turned = j.transpose()
-    (j, turned.mul(weights), turned.mul_vec(weighted))
+    (j, turned.mul(information), turned.mul_vec(weighted))
   })
   Quadratic(
     tiles: tile_rows(parts, []),
