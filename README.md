@@ -33,7 +33,10 @@ solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
 3D の姿勢は `Se3`、因子は `Spatial` です。ほかの使い方は 2D と同じです。
 
 ```emela
+import FactorGraph.Optimizer
+import FactorGraph.Optimizer.{DEFAULT_OPTIONS}
 import FactorGraph.Spatial
+import FactorGraph.Variables
 import Lie.Se3
 import Lie.So3
 import Linalg.Mat6
@@ -53,10 +56,12 @@ solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
 # solution.state の z は 0、0.9、1.8
 ```
 
-- 情報行列は 6×6 で、並びは x、y、z、回転ベクトル（回転軸の向きに、角度の長さを持つ 3 つの数）の順です
-- `Key` を自分で作るときは、`dimension` を 6 にします
-- 下の `Gnc` と `Guarded` に渡す線は、測った数が 6 つなので `Robust.limit_99(6)` のようにします
-- まとめて解くと、最初の値が悪いときに、良くない答えで止まることがあります。下の `Incremental` で姿勢を 1 つずつ足すと、避けられることがあります
+- 情報行列は 6×6 で、並びは x、y、z、回転ベクトルの順です。回転ベクトルは、回転軸の向きに、角度（ラジアン）の長さを持つ 3 つの数です
+- ROS の共分散は、`Se3.covariance_in_child` で測った姿勢から見た向きに直し、`Mat6.inverse` で情報行列にします
+- 下の例に出てくる `Key` の `dimension: 3` は、3D では 6 にします
+- 下の例に出てくる `limit` は、1 回に 6 つの数を測るので、`Gnc` では `Robust.limit_99(6)`、`Guarded` では `Robust.limit_9999(6)` にします
+- 最初の値が悪いと、`Optimizer` は良くない答えで止まることがあります。`Gnc` はそのうえ、本物のループをたくさん捨てます。長く走った地図では、姿勢を 1 つずつ足す `Incremental` か `Guarded` を使うと、避けられることがあります
+- 新しいセンサーの因子の例は、[spatial_test.emel](test/spatial_test.emel) の `finds_poses_from_the_points_that_they_see` にあります
 
 ## 間違った測定
 
@@ -160,11 +165,11 @@ Incremental.estimate(Guarded.graph(map))
 map1 = if Guarded.needs_review(map) { Guarded.reviewed(map) } else { map }
 ```
 
-- `reviewed` は全体を何度か解き直すので、3500 姿勢の地図で 1〜9 秒止まります（Apple M4）。弾いたループが多いほど長くかかります。誤差を大きく見積もりすぎると、数十秒かかることもあります。待てる時に呼んでください
+- `reviewed` は全体を何度か解き直すので、2D の 3500 姿勢の地図で 1〜9 秒止まります（Apple M4）。3D ではその数倍かかります。弾いたループが多いほど長くかかります。誤差を大きく見積もりすぎると、数十秒かかることもあります。待てる時に呼んでください
 - 走り終わったら、`needs_review` が偽でも 1 度 `reviewed` を呼んでください。合図が出ないまま、間違いが残っていることがあります
 - 線は `limit_9999` を勧めます。`limit_99` は、本物も 100 本に 1 本は弾きます。誤差の見積もりが小さすぎたときに、捨てる本物の数も `limit_9999` より多くなりました
 - 推定をさらに細かくしたいときは、`Guarded.graph(map)` に、上の `with_limits` と `settled` を使ってください
-- 同じ向きにずれた間違いが続くと、残ることがあります。結果は [SPEC](SPEC.md) の「M5b の結果」にあります
+- 同じ向きにずれた間違いが続くと、残ることがあります。1 歩ごとの誤差が大きいデータでは、1 本だけの惜しい間違いも残ることがあります。結果は [SPEC](SPEC.md) の「M5b の結果」（2D）と「M6 の結果」（3D）にあります
 - 疑う因子だけでは、変数は決まりません。新しい姿勢には、信じる因子を必ず 1 つ付けてください
 
 ## 手で解く

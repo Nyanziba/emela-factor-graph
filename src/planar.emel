@@ -12,7 +12,11 @@
 #
 # The first argument takes the poses out of the state. The residual is the `log` of the pose that
 # is left over, so the information matrix is in the order x, y, angle, and is measured in the frame
-# of the measured pose. See `Se2.covariance_in_child` for a covariance from ROS.
+# of the measured pose.
+#
+# ROS measures the covariance of a pose along the axes of the parent frame. `Se2.covariance_in_child`
+# turns it into the frame of the measured pose, and the inverse of that, by `Mat3.inverse`, is the
+# information matrix.
 
 import Factor.{Factor}
 import Lie.Se2

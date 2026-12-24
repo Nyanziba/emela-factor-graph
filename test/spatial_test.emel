@@ -2,6 +2,7 @@ import Autodiff.Dual
 import Autodiff.Dual.{Dual}
 import Factor
 import Factor.{Factor}
+import Gnc
 import Gnc.{Suspect}
 import Guarded
 import Incremental
@@ -132,7 +133,7 @@ fn between_has_the_derivatives_of_its_residual() {
       },
     )
     difference = largest_difference((by_hand.linearize)(vs), (automatic.linearize)(vs))
-    # The elements go up to about 3000.
+    # The numbers go up to about 1600.
     assert difference < 1.0e-11
   })
 }
@@ -153,6 +154,14 @@ fn prior_has_the_derivatives_of_its_residual() {
     difference = largest_difference((by_hand.linearize)(vs), (automatic.linearize)(vs))
     assert difference < 1.0e-11
   })
+}
+
+@test
+fn a_turn_counts_the_short_way_round() {
+  # 5 radians to the left are 1.28 to the right. The sum is the square of 2 pi - 5.
+  vs = Variables.of_kind(0, [pose(0.0, 0.0, 0.0, 0.0, 0.0, 5.0)])
+  prior = Spatial.prior(|s| s, vs.key(0), Se3.identity(), Mat6.identity())
+  assert Float.abs((prior.linearize)(vs).cost - 1.646564532561569) < 1.0e-14
 }
 
 @test
@@ -342,20 +351,26 @@ fn covariances_agree_with_gtsam() {
   assert held.sub(Matrix.identity(6)).norm() < 1.0e-13
 }
 
+# What `factors_of` has for pose `k` after the first one. For pose 17, it is false: it takes the pose
+# for pose 14.
+fn closures_of(k: Int) -> List[Suspect[Variables[Se3[Float]]]] {
+  closures = if k == 17 {
+    [Spatial.between(|s| s, name(4), name(17), truth(4).between(truth(14)), information())]
+  } else {
+    factors_of(k, 0.1).drop(1)
+  }
+  closures.map(|f| Suspect(factor: f, limit: Robust.limit_9999(6)))
+}
+
 @test
-fn a_false_closure_is_left_out() {
-  suspect = |f: Factor[Variables[Se3[Float]]]| Suspect(factor: f, limit: Robust.limit_9999(6))
-  # It takes pose 17 for pose 14.
-  false_one = Spatial.between(|s| s, name(4), name(17), truth(4).between(truth(14)), information())
+fn a_false_closure_does_not_get_in() {
   empty = Guarded.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
   map = List.range(0, 24).fold(empty, |m, k| {
-    factors = factors_of(k, 0.1)
-    closures = if k == 17 { [false_one] } else { factors.drop(1) }
     Guarded.update(
       m,
       |s| Variables.added(s, [guess(k, 0.1)]),
-      factors.take(1),
-      closures.map(suspect),
+      factors_of(k, 0.1).take(1),
+      closures_of(k),
     ) escape {
       Open(key:) -> panic("#{key} is open")
     }
@@ -365,6 +380,20 @@ fn a_false_closure_is_left_out() {
   graph = Incremental.with_limits(Guarded.graph(map), exact())
   settled = Incremental.settled(graph, 10) escape { Open(key:) -> panic("#{key} is open") }
   assert distance_from_gtsam(Incremental.estimate(settled)) < 1.0e-9
+}
+
+@test
+fn a_false_closure_gets_no_weight() {
+  odometry = List.range(0, 24).flat_map(|k| factors_of(k, 0.1).take(1))
+  closures = List.range(0, 24).flat_map(closures_of)
+  options = Options(tolerance: 1.0e-12, ..DEFAULT_OPTIONS)
+  result = Gnc.optimize(guesses(0.1), odometry, closures, options) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+  assert result.reason == Converged
+  assert result.weights == [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+  assert Float.abs(result.cost - 7.4757219644677) < 1.0e-11
+  assert distance_from_gtsam(result.state) < 1.0e-6
 }
 
 # Poses and points together.
@@ -424,13 +453,62 @@ fn finds_poses_from_the_points_that_they_see() {
   })
 }
 
-@test
-fn a_change_of_a_pose_has_six_numbers() {
-  p: Se3[Float] = Se3.identity()
-  assert p.dimension() == 6
-  message = Exit.attempt(|| p.moved([Vec3.zero()])) match {
+fn defect_of[A](f: fn() -> A fails {} uses {}) -> String {
+  Exit.attempt(f) match {
     Success(_) -> ""
     Failure(c) -> Cause.to_string(c)
   }
-  assert message == "defect: Se3 was given a change of 1 groups of three"
+}
+
+@test
+fn a_change_of_a_pose_has_six_numbers() {
+  p = truth(3)
+  (head, tail) = (Vec3(x: 0.1, y: 0.2, z: 0.3), Vec3(x: -0.7, y: 0.4, z: 0.9))
+  assert p.dimension() == 6
+  assert p.moved([head, tail]) == p.retract(Vec6(head:, tail:))
+  assert defect_of(|| p.moved([head])) == "defect: Se3 was given a change of 1 groups of three"
+}
+
+# Two poses, and factors that call the second one `key`.
+fn two_factors(key: Key) -> List[Factor[Variables[Se3[Float]]]] {
+  [
+    Spatial.prior(|s| s, name(0), truth(0), information()),
+    Spatial.between(|s| s, name(0), key, truth(0).between(truth(1)), information()),
+  ]
+}
+
+fn optimized_with(key: Key) -> Solution[Variables[Se3[Float]]] {
+  start = Variables.of_kind(0, [truth(0), truth(1)])
+  Optimizer.optimize(start, two_factors(key), DEFAULT_OPTIONS) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+fn graph_with(key: Key) -> Incremental[Variables[Se3[Float]]] {
+  empty = Incremental.empty(Variables.of_kind(0, []), DEFAULT_LIMITS)
+  Incremental.update(empty, |s| Variables.added(s, [truth(0), truth(1)]), two_factors(key)) escape {
+    Open(key:) -> panic("#{key} is open")
+  }
+}
+
+@test
+fn the_name_of_a_pose_says_that_it_has_six_numbers() {
+  # As for a pose in the plane.
+  wrong = Key(kind: 0, index: 1, dimension: 3)
+  given = "Key(kind: 0, index: 1, dimension: 3), whose dimension should be 6"
+  assert defect_of(|| optimized_with(wrong))
+    == "defect: Optimizer.optimize was given a factor of #{given}"
+  assert defect_of(|| graph_with(wrong)) == "defect: Incremental was given #{given}"
+  assert defect_of(|| Incremental.covariance(graph_with(name(1)), [wrong]))
+    == "defect: Incremental was given #{given}"
+}
+
+@test
+fn a_pose_that_is_not_in_the_state_is_a_defect() {
+  [-1, 2].each(|index| {
+    given = "Key(kind: 0, index: #{index}, dimension: 6), which is not in the state"
+    assert defect_of(|| optimized_with(name(index)))
+      == "defect: Optimizer.optimize was given a factor of #{given}"
+    assert defect_of(|| graph_with(name(index))) == "defect: Incremental was given #{given}"
+  })
 }

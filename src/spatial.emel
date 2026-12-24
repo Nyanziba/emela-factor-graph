@@ -12,14 +12,16 @@
 # ```
 #
 # The first argument takes the poses out of the state. The residual is the `log` of the pose that
-# is left over, so the information matrix is in the order x, y, z, then the rotation vector, and is
-# measured in the frame of the measured pose. See `Se3.covariance_in_child` for a covariance from
-# ROS.
+# is left over, so the information matrix is in the order x, y, z, then the rotation vector in
+# radians, and is measured in the frame of the measured pose.
+#
+# ROS measures the covariance of a pose along the axes of the parent frame. `Se3.covariance_in_child`
+# turns it into the frame of the measured pose, and the inverse of that, by `Mat6.inverse`, is the
+# information matrix.
 
 import Factor.{Factor}
 import Lie.Se3
 import Lie.Se3.{Se3}
-import Linalg.Mat3.{Mat3}
 import Linalg.Mat6.{Mat6}
 import Linalg.Vec3.{Vec3}
 import Linalg.Vec6.{Vec6}
