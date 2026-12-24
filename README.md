@@ -60,7 +60,7 @@ solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
 - ROS の共分散は、`Se3.covariance_in_child` で測った姿勢から見た向きに直し、`Mat6.inverse` で情報行列にします
 - 下の例に出てくる `Key` の `dimension: 3` は、3D では 6 にします
 - 下の例に出てくる `limit` は、1 回に 6 つの数を測るので、`Gnc` では `Robust.limit_99(6)`、`Guarded` では `Robust.limit_9999(6)` にします
-- 最初の値が悪いと、`Optimizer` は良くない答えで止まることがあります。`Gnc` はそのうえ、本物のループをたくさん捨てます。長く走った地図では、姿勢を 1 つずつ足す `Incremental` か `Guarded` を使うと、避けられることがあります
+- `Optimizer` と `Gnc` はまとめて解くので、最初の値が悪いと、良くない答えで止まることがあります。`Gnc` は、そのとき本物のループもたくさん捨て、それでも `Converged` を返します。長く走った地図では、姿勢を 1 つずつ足す `Incremental` か `Guarded` を使うと、避けられることがあります
 - 新しいセンサーの因子の例は、[spatial_test.emel](test/spatial_test.emel) の `finds_poses_from_the_points_that_they_see` にあります
 
 ## 間違った測定
@@ -165,7 +165,7 @@ Incremental.estimate(Guarded.graph(map))
 map1 = if Guarded.needs_review(map) { Guarded.reviewed(map) } else { map }
 ```
 
-- `reviewed` は全体を何度か解き直すので、2D の 3500 姿勢の地図で 1〜9 秒止まります（Apple M4）。3D ではその数倍かかります。弾いたループが多いほど長くかかります。誤差を大きく見積もりすぎると、数十秒かかることもあります。待てる時に呼んでください
+- `reviewed` は全体を何度か解き直すので、2D の 3500 姿勢の地図で 1〜9 秒止まります（Apple M4）。3D では、1 姿勢あたりでその数倍かかります。弾いたループが多いほど長くかかります。誤差を大きく見積もりすぎると、数十秒かかることもあります。待てる時に呼んでください
 - 走り終わったら、`needs_review` が偽でも 1 度 `reviewed` を呼んでください。合図が出ないまま、間違いが残っていることがあります
 - 線は `limit_9999` を勧めます。`limit_99` は、本物も 100 本に 1 本は弾きます。誤差の見積もりが小さすぎたときに、捨てる本物の数も `limit_9999` より多くなりました
 - 推定をさらに細かくしたいときは、`Guarded.graph(map)` に、上の `with_limits` と `settled` を使ってください
