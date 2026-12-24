@@ -1,6 +1,6 @@
 # emela-factor-graph
 
-位置や姿勢を、たくさんの測定からまとめて求める [Emela](https://github.com/emela-lang/emela) のライブラリです。C++ の GTSAM や g2o にあたります。今は平面（2D）の姿勢の因子があります。
+位置や姿勢を、たくさんの測定からまとめて求める [Emela](https://github.com/emela-lang/emela) のライブラリです。C++ の GTSAM や g2o にあたります。平面（2D）と空間（3D）の姿勢の因子があります。
 
 まだ作り始めたところです。作るものと順番は [SPEC.md](SPEC.md) にあります。行列、疎な連立方程式、回転と姿勢、自動微分は [emath](https://github.com/Nyanziba/emath) のものを使います。
 
@@ -27,6 +27,36 @@ solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
 
 - 答えを決めるだけの測定がないときは、`Open` で失敗し、決まらない変数を 1 つ教えます
 - 新しいセンサーは、ズレ（残差）を計算する関数を書けば足せます。微分は `Factor.from_residual` が求めます。例は [factor.emel](src/factor.emel) の先頭と [optimizer_test.emel](test/optimizer_test.emel) にあります
+
+## 3D
+
+3D の姿勢は `Se3`、因子は `Spatial` です。ほかの使い方は 2D と同じです。
+
+```emela
+import FactorGraph.Spatial
+import Lie.Se3
+import Lie.So3
+import Linalg.Mat6
+import Linalg.Vec3.{Vec3}
+
+# ドローンが 1 m ずつ 2 回上がった。最初の位置から直接測ると、2 m ではなく 1.7 m だった
+up = |z: Float| Se3.from_parts(So3.identity(), Vec3(x: 0.0, y: 0.0, z:))
+poses = Variables.of_kind(0, [up(0.0), up(1.0), up(2.0)])
+information = Mat6.identity()
+factors = [
+  Spatial.prior(|s| s, poses.key(0), Se3.identity(), information),
+  Spatial.between(|s| s, poses.key(0), poses.key(1), up(1.0), information),
+  Spatial.between(|s| s, poses.key(1), poses.key(2), up(1.0), information),
+  Spatial.between(|s| s, poses.key(0), poses.key(2), up(1.7), information),
+]
+solution = Optimizer.optimize(poses, factors, DEFAULT_OPTIONS)
+# solution.state の z は 0、0.9、1.8
+```
+
+- 情報行列は 6×6 で、並びは x、y、z、回転ベクトル（回転軸の向きに、角度の長さを持つ 3 つの数）の順です
+- `Key` を自分で作るときは、`dimension` を 6 にします
+- 下の `Gnc` と `Guarded` に渡す線は、測った数が 6 つなので `Robust.limit_99(6)` のようにします
+- まとめて解くと、最初の値が悪いときに、良くない答えで止まることがあります。下の `Incremental` で姿勢を 1 つずつ足すと、避けられることがあります
 
 ## 間違った測定
 
@@ -214,7 +244,7 @@ d0 = (0.3 - 0.1 - 0.2) / 3 = 0
 まだ版を出していないので、使うリポジトリを隣に clone します。
 
 ```sh
-git clone -b feat/math https://github.com/Nyanziba/x emela-x
+git clone https://github.com/Nyanziba/x emela-x
 git clone https://github.com/Nyanziba/emath
 git clone https://github.com/Nyanziba/emela-factor-graph
 cd emela-factor-graph

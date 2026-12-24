@@ -12,8 +12,10 @@
 # own, or in a `Both`, so each factor reads a variable with its own type.
 
 import Lie.Se2.{Se2}
+import Lie.Se3.{Se3}
 import Linalg.Vec2.{Vec2}
 import Linalg.Vec3.{Vec3}
+import Linalg.Vec6.{Vec6}
 import Math.Numeric.{Real}
 import Sparse.Element.{tiles_for}
 import Std.Array
@@ -32,10 +34,18 @@ impl Se2[T: Real]: Variable {
   fn dimension(self) { 3 }
   fn moved(self, delta) {
     delta match {
-      [d, ..] -> self.retract(
-        Vec3(x: Real.from_float(d.x), y: Real.from_float(d.y), z: Real.from_float(d.z)),
-      )
-      [] -> self
+      [d, ..] -> self.retract(lifted(d))
+      []      -> self
+    }
+  }
+}
+
+impl Se3[T: Real]: Variable {
+  fn dimension(self) { 6 }
+  fn moved(self, delta) {
+    delta match {
+      [head, tail, ..] -> self.retract(Vec6(head: lifted(head), tail: lifted(tail)))
+      _                -> panic("Se3 was given a change of #{delta.length()} groups of three")
     }
   }
 }
@@ -54,12 +64,14 @@ impl Vec3[T: Real]: Variable {
   fn dimension(self) { 3 }
   fn moved(self, delta) {
     delta match {
-      [d, ..] -> self.add(
-        Vec3(x: Real.from_float(d.x), y: Real.from_float(d.y), z: Real.from_float(d.z)),
-      )
-      [] -> self
+      [d, ..] -> self.add(lifted(d))
+      []      -> self
     }
   }
+}
+
+fn lifted[T: Real](v: Vec3[Float]) -> Vec3[T] {
+  Vec3(x: Real.from_float(v.x), y: Real.from_float(v.y), z: Real.from_float(v.z))
 }
 
 ## The name of one variable.

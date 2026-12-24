@@ -1,0 +1,92 @@
+# The factors of a pose graph in space.
+#
+# ```emela
+# import FactorGraph.Spatial
+#
+# # Pose 0 is at the origin, and the odometry says that pose 1 is one meter ahead of it.
+# ahead = Se3.from_parts(So3.identity(), Vec3(x: 1.0, y: 0.0, z: 0.0))
+# factors = [
+#   Spatial.prior(|s| s, poses.key(0), Se3.identity(), information),
+#   Spatial.between(|s| s, poses.key(0), poses.key(1), ahead, information),
+# ]
+# ```
+#
+# The first argument takes the poses out of the state. The residual is the `log` of the pose that
+# is left over, so the information matrix is in the order x, y, z, then the rotation vector, and is
+# measured in the frame of the measured pose. See `Se3.covariance_in_child` for a covariance from
+# ROS.
+
+import Factor.{Factor}
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Linalg.Mat3.{Mat3}
+import Linalg.Mat6.{Mat6}
+import Linalg.Vec3.{Vec3}
+import Linalg.Vec6.{Vec6}
+import Quadratic.{Quadratic}
+import Variables.{Key, Variables}
+
+## The pose of `key` was measured as `measured`.
+pub fn prior[S](
+  poses: fn(S) -> Variables[Se3[Float]] fails {} uses {},
+  key: Key,
+  measured: Se3[Float],
+  information: Mat6[Float],
+) -> Factor[S] {
+  Factor(keys: [key], linearize: |state| {
+    residual = measured.between(poses(state).at(key)).log()
+    j = Se3.right_jacobian_inverse(residual)
+    weighted = j.transpose().mul(information)
+    own = weighted.mul(j)
+    Quadratic(
+      tiles: [own.m00, own.m10, own.m11],
+      vectors: vectors_of(weighted.mul_vec(residual)),
+      cost: residual.dot(information.mul_vec(residual)),
+    )
+  })
+}
+
+## The pose of `to` seen from `from` was measured as `measured`.
+pub fn between[S](
+  poses: fn(S) -> Variables[Se3[Float]] fails {} uses {},
+  from: Key,
+  to: Key,
+  measured: Se3[Float],
+  information: Mat6[Float],
+) -> Factor[S] {
+  Factor(keys: [from, to], linearize: |state| {
+    all = poses(state)
+    relative = all.at(from).between(all.at(to))
+    residual = measured.between(relative).log()
+    # A change `d` of `from` changes `relative` as the change `-adjoint(inverse(relative)) * d` of
+    # `to` does.
+    j = Se3.right_jacobian_inverse(residual)
+    moved = relative.inverse().adjoint()
+    turned = moved.transpose()
+    weighted = j.transpose().mul(information)
+    own = weighted.mul(j)
+    cross = own.mul(moved)
+    first = turned.mul(cross)
+    g = weighted.mul_vec(residual)
+    Quadratic(
+      tiles: [
+        first.m00,
+        first.m10,
+        first.m11,
+        cross.m00.scale(-1.0),
+        cross.m01.scale(-1.0),
+        own.m00,
+        cross.m10.scale(-1.0),
+        cross.m11.scale(-1.0),
+        own.m10,
+        own.m11,
+      ],
+      vectors: vectors_of(turned.mul_vec(g).neg()).append(vectors_of(g)),
+      cost: residual.dot(information.mul_vec(residual)),
+    )
+  })
+}
+
+fn vectors_of(v: Vec6[Float]) -> List[Vec3[Float]] {
+  [v.head, v.tail]
+}
