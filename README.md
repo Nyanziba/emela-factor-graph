@@ -114,7 +114,7 @@ Incremental.covariance(graph1, [pose(1)])
 この例の共分散の対角は 2、3、2 です。x と角度は、最初の姿勢の分散 1 に、1 歩の分散 1 が足されます。y にはもう 1 が足されます。最初の姿勢の向きのぶれが、1 m 先では横のずれになるためです。
 
 - 絶対の位置を測っていないなら、最初の姿勢の `prior` は強くしてください（情報を 1e4 など）。地図をどこに置くかを決めるだけなので、強くしても形は変わりません。弱すぎると、`Open` になったり、次の `Guarded` が本物まで弾いたりします
-- 渡した `graph` は変わりません。更新が `Open` で失敗したら、前の `graph` から続けられます。測定が数でない値（NaN）や無限大のときも `Open` になります
+- 渡した `graph` は変わりません。更新が `Open` で失敗したら、前の `graph` から続けられます（[続けられない場合](docs/incremental-update.md#間違えやすいところ)もあります）。測定が数でない値（NaN）や無限大のときも `Open` になります
 - `DEFAULT_LIMITS` では、速さのために 1 mm ほどの変化を伝えません。走り終わったら、しきい値を 0 にして落ち着くまで更新すると、まとめて解いた解になります
 
 ```emela
@@ -122,6 +122,7 @@ exact = Incremental.with_limits(graph1, Limits(relinearize: 0.0, update: 0.0))
 Incremental.settled(exact, 10)
 ```
 
+- 因子を足したときに何がどの順で更新され、いつ線形化し直すかは、[docs/incremental-update.md](docs/incremental-update.md) にあります
 - 間違ったループが混ざるときは、次の `Guarded` を使います
 
 ### 間違ったループを捨てながら
