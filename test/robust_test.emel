@@ -193,3 +193,60 @@ fn a_suspect_without_a_finite_cost_is_left_out() {
     assert close(result.cost, clean.cost)
   })
 }
+
+# For a standard normal vector in d dimensions, the mass in a thin shell at radius r
+# is proportional to r^(d-1) exp(-r^2/2). Integrate in radius, so even d = 1 is regular.
+fn mass(d: Int, radius: Float) -> Float {
+  density = |r: Float| Math.pow_int(r, d - 1) * Math.exp(-0.5 * r * r)
+  step = radius / 128.0
+  List.range(0, 128).fold(0.0, |sum, i| {
+    r = step * Float.from_int(i)
+    sum + step * (density(r) + 4.0 * density(r + step / 2.0) + density(r + step)) / 6.0
+  })
+}
+
+@test
+fn the_limits_leave_the_promised_fraction_outside() {
+  List.range(1, 7).each(|d| {
+    # Beyond radius 10 the tail is negligible for all six dimensions.
+    total = mass(d, 10.0)
+    assert near(mass(d, Math.sqrt(Robust.limit_99(d))) / total, 0.99, 1.0e-5)
+    assert near(mass(d, Math.sqrt(Robust.limit_9999(d))) / total, 0.9999, 1.0e-5)
+  })
+}
+
+@test
+fn changing_the_unit_of_cost_does_not_change_the_weight() {
+  [0.25, 1.0, 4.0].each(|m| {
+    List.range(0, 80).each(|i| {
+      cost = Float.from_int(i) / 8.0
+      w = Gnc.weight(cost, 1.0, m)
+      assert 0.0 <= w && w <= 1.0
+      assert w >= Gnc.weight(cost + 0.125, 1.0, m)
+      assert close(w, Gnc.weight(9.0 * cost, 9.0, m))
+    })
+  })
+}
+
+@test
+fn exact_measurements_need_one_round_of_weights() {
+  start = Variables.of_kind(0, [forward(0.0)])
+  prior = Planar.prior(|s| s, start.key(0), forward(0.0), Mat3.identity())
+  result = consensus(start, [prior], [suspect(prior)])
+  assert result.rounds == 1
+  assert result.weights == [1.0]
+  assert result.cost == 0.0
+  assert result.reason == Converged
+}
+
+@test
+fn a_measurement_that_agrees_after_the_first_step_gets_full_weight() {
+  start = Variables.of_kind(0, [forward(3.0)])
+  prior = Planar.prior(|s| s, start.key(0), forward(0.0), Mat3.identity())
+  # At cost 9 with limit 1 the first weight is fractional. Both factors
+  # take the pose to zero, so the second round must give it full weight.
+  result = consensus(start, [prior], [Suspect(factor: prior, limit: 1.0)])
+  assert result.rounds == 2
+  assert result.weights == [1.0]
+  assert close(result.cost, 0.0)
+}

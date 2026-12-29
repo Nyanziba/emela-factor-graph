@@ -500,3 +500,21 @@ fn covariances_agree_with_the_inverse_of_the_whole_matrix() {
     )
   })
 }
+
+@test
+fn changing_limits_rechecks_the_largest_coordinate_of_the_first_variable() {
+  [Se2.from_xy_angle(-2.0, 0.0, 0.0), Se2.from_xy_angle(0.0, 2.0, 0.0)].each(|target| {
+    step = Growth(
+      poses: [Se2.identity()],
+      points: [],
+      factors: [Planar.prior(poses_of, pose(0), target, Mat3.identity())],
+    )
+    g = update(Incremental.empty(nothing(), DEFAULT_LIMITS), step)
+    moving = |r: Float| Incremental.is_moving(
+      Incremental.with_limits(g, Limits(relinearize: r, update: 0.0)),
+    )
+    assert moving(1.5)
+    assert !moving(2.0)
+    assert !moving(2.5)
+  })
+}

@@ -1,0 +1,23 @@
+import Linalg.Mat3
+import Linalg.Matrix
+import Linalg.Vec3.{Vec3}
+import Linalg.Vector
+import Quadratic
+
+@test
+fn a_fourth_coordinate_starts_a_new_tile() {
+  # The residual is 3 + x + 2y + 3z + 4w. Its Hessian divided by two is the
+  # outer product of (1, 2, 3, 4), with two unused coordinates after w.
+  q = Quadratic.from_jacobians(
+    Vector.from_list([3.0]),
+    Matrix.from_rows([[1.0]]),
+    [Matrix.from_rows([[1.0, 2.0, 3.0, 4.0]])],
+  )
+  a = Vec3(x: 1.0, y: 2.0, z: 3.0)
+  b = Vec3(x: 4.0, y: 0.0, z: 0.0)
+  assert q.cost == 9.0
+  assert q.vectors == [a.scale(3.0), b.scale(3.0)]
+  assert q.tiles
+    == [Mat3.outer(a, a), Mat3.outer(b, a), Mat3.diagonal(Vec3(x: 16.0, y: 1.0, z: 1.0))]
+  assert q.scaled(2.0).scaled(0.5) == q
+}
