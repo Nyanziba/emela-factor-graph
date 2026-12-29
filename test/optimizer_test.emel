@@ -316,3 +316,18 @@ fn a_cost_that_is_not_a_number_is_no_open_variable() {
   assert result.reason == Stuck
   assert result.state == vs
 }
+
+@test
+fn a_step_that_gains_exactly_the_least_change_is_enough_to_stop() {
+  start = Variables.of_kind(0, [Se2.identity()])
+  prior = Planar.prior(|s| s, start.key(0), Se2.from_xy_angle(1.0, 0.0, 0.0), Mat3.identity())
+  [0.0, 0.5, 1.0, 2.0].each(|threshold| {
+    options = Options(iterations: 1, tolerance: 0.0, least_change: threshold)
+    result = Optimizer.optimize(start, [prior], options) escape {
+      Open(key:) -> panic("#{key} is open")
+    }
+    assert result.cost == 0.0
+    assert result.iterations == 1
+    assert result.reason == (if threshold < 1.0 { OutOfIterations } else { Converged })
+  })
+}

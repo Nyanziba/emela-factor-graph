@@ -884,3 +884,17 @@ fn there_can_be_many_suspects() {
   assert Guarded.used(map).length() == count
   assert !Guarded.used(map).any(|u| u)
 }
+
+@test
+fn an_increase_equal_to_the_limit_is_admitted() {
+  start = begun(Mat3.identity())
+  # For two unit priors at 0 and 2 the minimum is at 1, with cost 1 + 1.
+  second = Planar.prior(|s| s, pose(0), Se2.from_xy_angle(2.0, 0.0, 0.0), Mat3.identity())
+  [1.5, 2.0, 2.5].each(|limit| {
+    next = Guarded.update(start, |s| s, [], [Suspect(factor: second, limit:)]) escape {
+      Open(key:) -> panic("#{key} is open")
+    }
+    assert Guarded.used(next) == [limit >= 2.0]
+    assert Float.abs(Guarded.cost(next) - Float.min(limit, 2.0)) < 1.0e-9
+  })
+}
